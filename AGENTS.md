@@ -1,0 +1,45 @@
+# Drongo 仓库开发与代理协同规范（AGENTS.md）
+
+## 1. 唯一事实来源（Single Source of Truth）
+
+所有设计、接口、错误码、退出码、安全不变量与验收标准均严格以冻结规格为准；未在规格中定义的功能、抽象或依赖，**严禁擅自添加**：
+
+- 总规格书：[`docs/SPEC-v0.1.md`](docs/SPEC-v0.1.md)（v0.1.1 冻结基线）
+- 架构与模块边界：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+- 威胁模型：[`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)
+- 安全不变量：[`docs/SECURITY_INVARIANTS.md`](docs/SECURITY_INVARIANTS.md)
+- 协议兼容性与 FSM：[`docs/PROTOCOL_COMPATIBILITY.md`](docs/PROTOCOL_COMPATIBILITY.md)
+- 开发里程碑计划：[`docs/DEVELOPMENT_PLAN.md`](docs/DEVELOPMENT_PLAN.md)
+- 确定性验收标准（GT-01 ~ GT-30）：[`docs/ACCEPTANCE_TESTS.md`](docs/ACCEPTANCE_TESTS.md)
+- 核心架构决策记录：[`docs/adr/`](docs/adr/)（`ADR-001` ~ `ADR-005`）
+
+## 2. 不可违背的工程红线
+
+1. **极简依赖**：Python 3.12+ 与 `uv` 管理。运行时第三方依赖严格限定为 `pyyaml`、`rfc8785`、`tomlkit`；测试依赖严格限定为 `pytest`、`pytest-asyncio`。严禁提前编写 `v0.2` / `v0.3` 冗余抽象接口。
+2. **十模块边界与单向 DAG**：源码仅允许存在于 `src/drongo/` 下 `cli`、`config`、`integrity`、`policy`、`protocol`、`runtime`、`transport`、`process`、`sync`、`storage` 10 个子包中：
+   - `policy` 必须是纯函数无状态引擎，严禁导入 `storage`、`runtime`、`transport`、`process` 或执行任何磁盘/网络/OS I/O。
+   - `runtime` 严禁导入 `transport`、`cli`、`sync`（含传递依赖）。
+   - `sync` 严禁导入 `runtime`、`transport`、`process`（含传递依赖）。
+   - `protocol`、`storage` 仅允许依赖标准库。
+   - `AuditSink`（`0600` JSONL）与 `StateStore`（权威状态）物理分离，互不导入。
+3. **核心安全与协议不变量**：
+   - 策略判定顺序固定为 `显式 deny → 显式 allow → 引擎内置默认 DENY`；`default` Profile 的 `deny` 必须为 `[]`。
+   - 有效权限严格按 $P_{\text{eff}} = (P_{\text{user}} \cap P_{\text{workspace}}) \setminus D_{\text{extra}}$ 计算；`.drongo.yaml` 禁止包含 `allow`；未绑定工作区上限锁定为 `defaults.profile`。
+   - L1 哈希纳入 `env` 完整键值对、`secrets` 引用名与 `integrity` 配置（绝不含明文密钥值）；L2 如实汇报四级保障度；在线探测前强制执行信任门禁（Exit Code `6`）；L3 遍历全部分页 `nextCursor` 后对完整单工具对象做 RFC 8785 JCS 哈希。
+   - 协议版本白名单锁定为 `["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]`；双向 Method Policy Matrix 默认拒绝；全量双向转译上游 Request ID；仅 `READY` 可放行 `tools/call`，`list_changed` 立即切入 `REVERIFYING` 并通过 `reverify_dirty` 串行收敛。
+   - `stdio` 单帧硬上限 16 MB（严禁受限于 64 KB 默认缓冲）；`stdout` 严禁输出任何非 JSON-RPC 字节；子进程必须使用 `start_new_session=True` + 进程组两级回收（`SIGTERM` → 1s → `SIGKILL`），**严禁使用 `preexec_fn`**。
+   - `DRONGO_STATE_DIR` 与 `backups/` 权限强制 `0700`，备份/状态/审计文件强制 `0600`；`sync` 严格实现完整所有权矩阵、CAS SHA-256、补偿 Journal（`sync-journal.json`）及全链路 `"[REDACTED]"` 密钥脱敏。
+
+## 3. 严格里程碑门禁工作流
+
+开发严格按 `M00 → M01 → M02 → M03 → M04 → M05 → M06` 单向推进：
+- 每次仅执行当前指定的一个里程碑；未获维护者明确确认，**严禁提前编写下一里程碑的代码或测试**。
+- 每个里程碑收口前必须执行以下两条命令并验证全部通过：
+
+```bash
+uv run python scripts/check_dependencies.py
+```
+
+```bash
+uv run pytest
+```

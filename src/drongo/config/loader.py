@@ -1,0 +1,631 @@
+"""Strict YAML decoding, workspace config discovery, and lazy per-server secret resolution."""
+
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Hashable, Mapping
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from drongo.config.errors import ConfigError
+from drongo.config.fs import atomic_write_text
+from drongo.config.models import (
+    ClientConfig,
+    DefaultsConfig,
+    DrongoConfig,
+    IntegrityConfig,
+    ProfileConfig,
+    ServerConfig,
+    WorkspaceConfig,
+)
+from drongo.config.paths import (
+    build_placeholder_context,
+    expand_placeholders,
+    resolve_home_dir,
+    validate_placeholders,
+)
+from drongo.policy import validate_pattern
+
+SUPPORTED_SCHEMA_VERSION = "0.1"
+SUPPORTED_LIST_CHANGED_MODES = frozenset({"strict", "reverify"})
+SUPPORTED_GUARANTEES = frozenset(
+    {"dev_unpinned", "version_pinned", "artifact_pinned", "environment_pinned"}
+)
+SUPPORTED_CLIENT_ADAPTERS = frozenset({"codex-toml", "claude-code", "vscode-mcp-json"})
+SUPPORTED_CLIENT_PLATFORMS = frozenset({"darwin", "linux"})
+SUPPORTED_VSCODE_ROOT_KEYS = frozenset({"servers", "mcpServers"})
+
+_SECRET_REF_RE = re.compile(r"^env:[A-Za-z_][A-Za-z0-9_]*$")
+_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+MINIMAL_CONFIG_YAML = """schema_version: "0.1"
+
+defaults:
+  profile: "default"
+  on_unknown_tool: "deny"
+  on_drift: "block"
+  on_list_changed: "reverify"
+  probe_timeout_ms: 8000
+  audit_log: "${DRONGO_STATE_DIR}/audit.jsonl"
+
+servers: {}
+
+profiles:
+  default:
+    description: "Minimal fail-closed baseline"
+    servers: []
+    allow: []
+    deny: []
+
+clients: {}
+"""
+
+
+class _StrictSafeLoader(yaml.SafeLoader):
+    """YAML SafeLoader that rejects duplicate mapping keys."""
+
+
+def _construct_mapping_no_duplicates(
+    loader: _StrictSafeLoader,
+    node: yaml.MappingNode,
+    deep: bool = False,
+) -> dict[Any, Any]:
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if not isinstance(key, Hashable):
+            raise ConfigError(f"Unhashable YAML mapping key: {key!r}")
+        if key in mapping:
+            raise ConfigError(f"Duplicate YAML key: {key!r}")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_StrictSafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_mapping_no_duplicates,
+)
+
+
+def _load_yaml_mapping(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        raise ConfigError(f"Configuration file not found: {path}")
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(f"Unable to read configuration file '{path}': {exc}") from exc
+
+    try:
+        loaded = yaml.load(raw_text, Loader=_StrictSafeLoader)
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"Invalid YAML in '{path}': {exc}") from exc
+
+    if not isinstance(loaded, dict):
+        raise ConfigError(f"Configuration root in '{path}' must be a YAML mapping.")
+    for key in loaded:
+        if not isinstance(key, str):
+            raise ConfigError(f"All YAML keys in '{path}' must be strings, got {key!r}.")
+    return loaded
+
+
+def _require_mapping(obj: Any, *, field_name: str) -> dict[str, Any]:
+    if not isinstance(obj, dict):
+        raise ConfigError(f"Field '{field_name}' must be a mapping.")
+    for key in obj:
+        if not isinstance(key, str):
+            raise ConfigError(f"Keys in '{field_name}' must be strings, got {key!r}.")
+    return obj
+
+
+def _require_non_empty_str(obj: Any, *, field_name: str) -> str:
+    if not isinstance(obj, str) or not obj:
+        raise ConfigError(f"Field '{field_name}' must be a non-empty string.")
+    return obj
+
+
+def _require_str(obj: Any, *, field_name: str) -> str:
+    if not isinstance(obj, str):
+        raise ConfigError(f"Field '{field_name}' must be a string.")
+    return obj
+
+
+def _require_bool(obj: Any, *, field_name: str) -> bool:
+    if not isinstance(obj, bool):
+        raise ConfigError(f"Field '{field_name}' must be a boolean.")
+    return obj
+
+
+def _require_positive_int(obj: Any, *, field_name: str) -> int:
+    if isinstance(obj, bool) or not isinstance(obj, int) or obj <= 0:
+        raise ConfigError(f"Field '{field_name}' must be a positive integer.")
+    return obj
+
+
+def _require_str_list(obj: Any, *, field_name: str) -> tuple[str, ...]:
+    if not isinstance(obj, list):
+        raise ConfigError(f"Field '{field_name}' must be a list of strings.")
+    result: list[str] = []
+    for idx, item in enumerate(obj):
+        if not isinstance(item, str):
+            raise ConfigError(f"Item '{field_name}[{idx}]' must be a string.")
+        result.append(item)
+    return tuple(result)
+
+
+def _reject_unknown_keys(
+    mapping: Mapping[str, Any],
+    allowed: frozenset[str],
+    *,
+    field_name: str,
+) -> None:
+    unknown = set(mapping) - allowed
+    if unknown:
+        raise ConfigError(
+            f"Unknown key(s) in '{field_name}': {sorted(unknown)}."
+        )
+
+
+def _require_keys(
+    mapping: Mapping[str, Any],
+    required: frozenset[str],
+    *,
+    field_name: str,
+) -> None:
+    missing = required - set(mapping)
+    if missing:
+        raise ConfigError(
+            f"Missing required key(s) in '{field_name}': {sorted(missing)}."
+        )
+
+
+def init_config(drongo_home: Path, *, force: bool = False) -> Path:
+    """Initialize DRONGO_HOME with the minimal valid drongo.yaml."""
+    config_path = drongo_home / "drongo.yaml"
+    if config_path.exists() and not force:
+        raise ConfigError(
+            f"Configuration already exists at '{config_path}' (use --force to overwrite)."
+        )
+    atomic_write_text(config_path, MINIMAL_CONFIG_YAML)
+    return config_path
+
+
+def _parse_defaults(
+    raw_defaults: Any,
+    placeholder_ctx: Mapping[str, str],
+) -> DefaultsConfig:
+    defaults_map = _require_mapping(raw_defaults, field_name="defaults")
+    required = frozenset(
+        {
+            "profile",
+            "on_unknown_tool",
+            "on_drift",
+            "on_list_changed",
+            "probe_timeout_ms",
+            "audit_log",
+        }
+    )
+    _reject_unknown_keys(defaults_map, required, field_name="defaults")
+    _require_keys(defaults_map, required, field_name="defaults")
+
+    profile = _require_non_empty_str(defaults_map["profile"], field_name="defaults.profile")
+    on_unknown_tool = _require_str(
+        defaults_map["on_unknown_tool"], field_name="defaults.on_unknown_tool"
+    )
+    if on_unknown_tool != "deny":
+        raise ConfigError("Field 'defaults.on_unknown_tool' must be 'deny' (fail-closed).")
+
+    on_drift = _require_str(defaults_map["on_drift"], field_name="defaults.on_drift")
+    if on_drift != "block":
+        raise ConfigError("Field 'defaults.on_drift' must be 'block' in v0.1.")
+
+    on_list_changed = _require_str(
+        defaults_map["on_list_changed"], field_name="defaults.on_list_changed"
+    )
+    if on_list_changed not in SUPPORTED_LIST_CHANGED_MODES:
+        raise ConfigError(
+            f"Field 'defaults.on_list_changed' must be one of {sorted(SUPPORTED_LIST_CHANGED_MODES)}."
+        )
+
+    probe_timeout_ms = _require_positive_int(
+        defaults_map["probe_timeout_ms"], field_name="defaults.probe_timeout_ms"
+    )
+    audit_log_raw = _require_non_empty_str(
+        defaults_map["audit_log"], field_name="defaults.audit_log"
+    )
+    audit_log_expanded = expand_placeholders(
+        audit_log_raw,
+        placeholder_ctx,
+        field_name="defaults.audit_log",
+    )
+
+    return DefaultsConfig(
+        profile=profile,
+        on_unknown_tool=on_unknown_tool,
+        on_drift=on_drift,
+        on_list_changed=on_list_changed,
+        probe_timeout_ms=probe_timeout_ms,
+        audit_log_raw=audit_log_raw,
+        audit_log=Path(audit_log_expanded),
+    )
+
+
+def _parse_integrity(raw_integrity: Any, *, server_name: str) -> IntegrityConfig:
+    field = f"servers.{server_name}.integrity"
+    imap = _require_mapping(raw_integrity, field_name=field)
+    allowed = frozenset({"guarantee", "package_manager", "oci_digest", "binary_digests"})
+    _reject_unknown_keys(imap, allowed, field_name=field)
+    _require_keys(imap, frozenset({"guarantee"}), field_name=field)
+
+    guarantee = _require_str(imap["guarantee"], field_name=f"{field}.guarantee")
+    if guarantee not in SUPPORTED_GUARANTEES:
+        raise ConfigError(
+            f"Field '{field}.guarantee' must be one of {sorted(SUPPORTED_GUARANTEES)}."
+        )
+
+    package_manager: str | None = None
+    if "package_manager" in imap and imap["package_manager"] is not None:
+        package_manager = _require_non_empty_str(
+            imap["package_manager"], field_name=f"{field}.package_manager"
+        )
+
+    oci_digest: str | None = None
+    if "oci_digest" in imap and imap["oci_digest"] is not None:
+        oci_digest = _require_non_empty_str(imap["oci_digest"], field_name=f"{field}.oci_digest")
+        if not _DIGEST_RE.match(oci_digest):
+            raise ConfigError(
+                f"Field '{field}.oci_digest' must match 'sha256:<64-hex>'."
+            )
+
+    binary_digests: dict[str, str] = {}
+    if "binary_digests" in imap and imap["binary_digests"] is not None:
+        bd_map = _require_mapping(imap["binary_digests"], field_name=f"{field}.binary_digests")
+        for platform_key, digest_val in bd_map.items():
+            if "/" not in platform_key or not platform_key:
+                raise ConfigError(
+                    f"Key '{platform_key}' in '{field}.binary_digests' must be '<os>/<arch>'."
+                )
+            digest_str = _require_non_empty_str(
+                digest_val, field_name=f"{field}.binary_digests.{platform_key}"
+            )
+            if not _DIGEST_RE.match(digest_str):
+                raise ConfigError(
+                    f"Field '{field}.binary_digests.{platform_key}' must match 'sha256:<64-hex>'."
+                )
+            binary_digests[platform_key] = digest_str
+
+    return IntegrityConfig(
+        guarantee=guarantee,
+        package_manager=package_manager,
+        oci_digest=oci_digest,
+        binary_digests=binary_digests,
+    )
+
+
+def _parse_server(name: str, raw_server: Any) -> ServerConfig:
+    if not name or any(ch in name for ch in (".", "*", "?")) or any(ch.isspace() for ch in name):
+        raise ConfigError(
+            f"Invalid server name {name!r}: must be non-empty and free of '.', '*', '?', whitespace."
+        )
+    field = f"servers.{name}"
+    smap = _require_mapping(raw_server, field_name=field)
+    allowed = frozenset(
+        {
+            "transport",
+            "command",
+            "args",
+            "env_allowlist",
+            "env",
+            "secrets",
+            "integrity",
+            "isolation",
+        }
+    )
+    required = frozenset({"transport", "command", "integrity"})
+    _reject_unknown_keys(smap, allowed, field_name=field)
+    _require_keys(smap, required, field_name=field)
+
+    transport = _require_str(smap["transport"], field_name=f"{field}.transport")
+    if transport != "stdio":
+        raise ConfigError(f"Field '{field}.transport' must be 'stdio' in v0.1.")
+
+    command = _require_non_empty_str(smap["command"], field_name=f"{field}.command")
+    validate_placeholders(command, field_name=f"{field}.command")
+
+    args = _require_str_list(smap.get("args", []), field_name=f"{field}.args")
+    for idx, arg in enumerate(args):
+        validate_placeholders(arg, field_name=f"{field}.args[{idx}]")
+
+    env_allowlist = _require_str_list(
+        smap.get("env_allowlist", []), field_name=f"{field}.env_allowlist"
+    )
+    for idx, var_name in enumerate(env_allowlist):
+        if not var_name or "=" in var_name or any(ch.isspace() for ch in var_name):
+            raise ConfigError(
+                f"Invalid env var name in '{field}.env_allowlist[{idx}]': {var_name!r}"
+            )
+
+    env_map: dict[str, str] = {}
+    if "env" in smap:
+        raw_env = _require_mapping(smap["env"], field_name=f"{field}.env")
+        for k, v in raw_env.items():
+            if not k or "=" in k or any(ch.isspace() for ch in k):
+                raise ConfigError(f"Invalid env key '{k}' in '{field}.env'.")
+            val = _require_str(v, field_name=f"{field}.env.{k}")
+            validate_placeholders(val, field_name=f"{field}.env.{k}")
+            env_map[k] = val
+
+    secrets_map: dict[str, str] = {}
+    if "secrets" in smap:
+        raw_secrets = _require_mapping(smap["secrets"], field_name=f"{field}.secrets")
+        for k, v in raw_secrets.items():
+            if not k or "=" in k or any(ch.isspace() for ch in k):
+                raise ConfigError(f"Invalid secret target key '{k}' in '{field}.secrets'.")
+            ref = _require_non_empty_str(v, field_name=f"{field}.secrets.{k}")
+            if not _SECRET_REF_RE.match(ref):
+                raise ConfigError(
+                    f"Field '{field}.secrets.{k}' must use 'env:<ENV_VAR_NAME>' reference syntax."
+                )
+            secrets_map[k] = ref
+
+    integrity = _parse_integrity(smap["integrity"], server_name=name)
+
+    isolation: str | None = None
+    if "isolation" in smap and smap["isolation"] is not None:
+        isolation = _require_non_empty_str(smap["isolation"], field_name=f"{field}.isolation")
+
+    return ServerConfig(
+        name=name,
+        transport=transport,
+        command=command,
+        args=args,
+        env_allowlist=env_allowlist,
+        env=env_map,
+        secrets=secrets_map,
+        integrity=integrity,
+        isolation=isolation,
+    )
+
+
+def _parse_profile(
+    name: str,
+    raw_profile: Any,
+    *,
+    defined_servers: set[str],
+) -> ProfileConfig:
+    if not name or any(ch.isspace() for ch in name):
+        raise ConfigError(f"Invalid profile name: {name!r}")
+    field = f"profiles.{name}"
+    pmap = _require_mapping(raw_profile, field_name=field)
+    allowed = frozenset({"description", "servers", "allow", "deny"})
+    required = frozenset({"servers", "allow", "deny"})
+    _reject_unknown_keys(pmap, allowed, field_name=field)
+    _require_keys(pmap, required, field_name=field)
+
+    description = ""
+    if "description" in pmap:
+        description = _require_str(pmap["description"], field_name=f"{field}.description")
+
+    servers = _require_str_list(pmap["servers"], field_name=f"{field}.servers")
+    for srv in servers:
+        if srv not in defined_servers:
+            raise ConfigError(
+                f"Profile '{name}' references undefined server '{srv}'."
+            )
+
+    allow = _require_str_list(pmap["allow"], field_name=f"{field}.allow")
+    for idx, pattern in enumerate(allow):
+        try:
+            validate_pattern(pattern)
+        except ValueError as exc:
+            raise ConfigError(f"Invalid pattern in '{field}.allow[{idx}]': {exc}") from exc
+
+    deny = _require_str_list(pmap["deny"], field_name=f"{field}.deny")
+    if name == "default" and "*" in deny:
+        raise ConfigError(
+            "The 'default' profile must not contain wildcard '*' in 'deny' "
+            "(built-in default-deny handles unmatched tools)."
+        )
+    for idx, pattern in enumerate(deny):
+        try:
+            validate_pattern(pattern)
+        except ValueError as exc:
+            raise ConfigError(f"Invalid pattern in '{field}.deny[{idx}]': {exc}") from exc
+
+    return ProfileConfig(
+        name=name,
+        description=description,
+        servers=servers,
+        allow=allow,
+        deny=deny,
+    )
+
+
+def _parse_client(name: str, raw_client: Any) -> ClientConfig:
+    field = f"clients.{name}"
+    cmap = _require_mapping(raw_client, field_name=field)
+    allowed = frozenset({"enabled", "adapter", "config_path", "root_key"})
+    required = frozenset({"enabled", "adapter", "config_path"})
+    _reject_unknown_keys(cmap, allowed, field_name=field)
+    _require_keys(cmap, required, field_name=field)
+
+    enabled = _require_bool(cmap["enabled"], field_name=f"{field}.enabled")
+    adapter = _require_str(cmap["adapter"], field_name=f"{field}.adapter")
+    if adapter not in SUPPORTED_CLIENT_ADAPTERS:
+        raise ConfigError(
+            f"Field '{field}.adapter' must be one of {sorted(SUPPORTED_CLIENT_ADAPTERS)}."
+        )
+
+    raw_paths = _require_mapping(cmap["config_path"], field_name=f"{field}.config_path")
+    if not raw_paths:
+        raise ConfigError(f"Field '{field}.config_path' must not be empty.")
+    _reject_unknown_keys(
+        raw_paths,
+        SUPPORTED_CLIENT_PLATFORMS,
+        field_name=f"{field}.config_path",
+    )
+    config_path: dict[str, str] = {}
+    for platform_name, path_tmpl in raw_paths.items():
+        tmpl = _require_non_empty_str(
+            path_tmpl, field_name=f"{field}.config_path.{platform_name}"
+        )
+        validate_placeholders(tmpl, field_name=f"{field}.config_path.{platform_name}")
+        config_path[platform_name] = tmpl
+
+    root_key: str | None = None
+    if "root_key" in cmap and cmap["root_key"] is not None:
+        if adapter != "vscode-mcp-json":
+            raise ConfigError(
+                f"Field '{field}.root_key' is only valid for adapter 'vscode-mcp-json'."
+            )
+        root_key = _require_str(cmap["root_key"], field_name=f"{field}.root_key")
+        if root_key not in SUPPORTED_VSCODE_ROOT_KEYS:
+            raise ConfigError(
+                f"Field '{field}.root_key' must be one of {sorted(SUPPORTED_VSCODE_ROOT_KEYS)}."
+            )
+
+    return ClientConfig(
+        name=name,
+        enabled=enabled,
+        adapter=adapter,
+        config_path=config_path,
+        root_key=root_key,
+    )
+
+
+def load_config(
+    config_path: Path,
+    *,
+    cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> DrongoConfig:
+    """Strictly parse and validate drongo.yaml without eagerly resolving secret values."""
+    root = _load_yaml_mapping(config_path)
+    allowed_top = frozenset({"schema_version", "defaults", "servers", "profiles", "clients"})
+    required_top = frozenset({"schema_version", "defaults", "servers", "profiles"})
+    _reject_unknown_keys(root, allowed_top, field_name="root")
+    _require_keys(root, required_top, field_name="root")
+
+    schema_version = _require_str(root["schema_version"], field_name="schema_version")
+    if schema_version != SUPPORTED_SCHEMA_VERSION:
+        raise ConfigError(
+            f"Unsupported schema_version {schema_version!r}; expected {SUPPORTED_SCHEMA_VERSION!r}."
+        )
+
+    placeholder_ctx = build_placeholder_context(cwd=cwd, env=env)
+    defaults = _parse_defaults(root["defaults"], placeholder_ctx)
+
+    raw_servers = _require_mapping(root["servers"], field_name="servers")
+    servers = {
+        srv_name: _parse_server(srv_name, raw_srv)
+        for srv_name, raw_srv in raw_servers.items()
+    }
+
+    raw_profiles = _require_mapping(root["profiles"], field_name="profiles")
+    defined_servers = set(servers)
+    profiles = {
+        prof_name: _parse_profile(prof_name, raw_prof, defined_servers=defined_servers)
+        for prof_name, raw_prof in raw_profiles.items()
+    }
+    if "default" not in profiles:
+        raise ConfigError("Configuration must define a 'default' profile.")
+    if defaults.profile not in profiles:
+        raise ConfigError(
+            f"Field 'defaults.profile' references undefined profile '{defaults.profile}'."
+        )
+
+    raw_clients = _require_mapping(root.get("clients", {}), field_name="clients")
+    clients = {
+        client_name: _parse_client(client_name, raw_client)
+        for client_name, raw_client in raw_clients.items()
+    }
+
+    return DrongoConfig(
+        schema_version=schema_version,
+        defaults=defaults,
+        servers=servers,
+        profiles=profiles,
+        clients=clients,
+    )
+
+
+def resolve_server_secrets(
+    server: ServerConfig,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Lazily resolve 'env:<VAR>' secret references for a single target server."""
+    environ = os.environ if env is None else env
+    resolved: dict[str, str] = {}
+    for target_key, ref in server.secrets.items():
+        if not ref.startswith("env:"):
+            raise ConfigError(
+                f"Unsupported secret reference scheme for '{server.name}.{target_key}'."
+            )
+        var_name = ref[4:]
+        if var_name not in environ:
+            raise ConfigError(
+                f"Missing host environment variable '{var_name}' required by "
+                f"servers.{server.name}.secrets.{target_key}."
+            )
+        resolved[target_key] = environ[var_name]
+    return resolved
+
+
+def find_workspace_config(cwd: Path, home: Path | None = None) -> Path | None:
+    """Walk upward from CWD to locate .drongo.yaml, stopping at .git or HOME."""
+    current = Path(os.path.realpath(cwd))
+    home_real = Path(os.path.realpath(resolve_home_dir() if home is None else home))
+    bounded_by_home = current == home_real or current.is_relative_to(home_real)
+
+    while True:
+        candidate = current / ".drongo.yaml"
+        if candidate.is_file():
+            return candidate
+        if (current / ".git").exists():
+            return None
+        if bounded_by_home and current == home_real:
+            return None
+        parent = current.parent
+        if parent == current:
+            return None
+        current = parent
+
+
+def load_workspace_config(path: Path) -> WorkspaceConfig:
+    """Strictly parse workspace .drongo.yaml, forbidding 'allow'."""
+    root = _load_yaml_mapping(path)
+    if "allow" in root:
+        raise ConfigError(
+            f"Workspace config '{path}' must not contain 'allow' field."
+        )
+
+    allowed = frozenset({"schema_version", "profile", "extra_deny"})
+    _reject_unknown_keys(root, allowed, field_name=str(path))
+    _require_keys(root, frozenset({"schema_version"}), field_name=str(path))
+
+    schema_version = _require_str(root["schema_version"], field_name="schema_version")
+    if schema_version != SUPPORTED_SCHEMA_VERSION:
+        raise ConfigError(
+            f"Unsupported workspace schema_version {schema_version!r} in '{path}'."
+        )
+
+    profile: str | None = None
+    if "profile" in root and root["profile"] is not None:
+        profile = _require_non_empty_str(root["profile"], field_name="profile")
+
+    extra_deny = _require_str_list(root.get("extra_deny", []), field_name="extra_deny")
+    for idx, pattern in enumerate(extra_deny):
+        try:
+            validate_pattern(pattern)
+        except ValueError as exc:
+            raise ConfigError(f"Invalid pattern in 'extra_deny[{idx}]': {exc}") from exc
+
+    return WorkspaceConfig(
+        path=path,
+        schema_version=schema_version,
+        profile=profile,
+        extra_deny=extra_deny,
+    )

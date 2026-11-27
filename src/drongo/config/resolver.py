@@ -1,0 +1,100 @@
+"""Effective permission resolver combining user cap, workspace config, and extra_deny."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from pathlib import Path
+
+from drongo.config.errors import ConfigError
+from drongo.config.loader import find_workspace_config, load_workspace_config
+from drongo.config.models import DrongoConfig, ResolvedEffectiveConfig, WorkspaceConfig
+from drongo.config.paths import (
+    resolve_drongo_state_dir,
+    resolve_home_dir,
+    resolve_workspace_dir,
+)
+from drongo.config.trust import lookup_trusted_workspace_profile
+from drongo.policy import EffectivePolicy
+
+
+def _require_defined_profile(
+    config: DrongoConfig,
+    profile_name: str,
+    *,
+    source: str,
+) -> None:
+    if profile_name not in config.profiles:
+        raise ConfigError(
+            f"Profile '{profile_name}' from {source} is not defined in drongo.yaml."
+        )
+
+
+def resolve_effective_policy(
+    config: DrongoConfig,
+    *,
+    cwd: Path | None = None,
+    cli_profile: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> ResolvedEffectiveConfig:
+    """Compute P_eff = (P_user ∩ P_workspace) \\ D_extra with strict precedence."""
+    environ = os.environ if env is None else env
+    workspace_dir = resolve_workspace_dir(cwd)
+    home_dir = resolve_home_dir(environ)
+    state_dir = resolve_drongo_state_dir(environ)
+
+    if cli_profile is not None:
+        if not cli_profile:
+            raise ConfigError("CLI '--profile' must not be empty.")
+        user_profile_name = cli_profile
+        user_source = "cli:--profile"
+        _require_defined_profile(config, user_profile_name, source=user_source)
+    elif environ.get("DRONGO_PROFILE"):
+        user_profile_name = environ["DRONGO_PROFILE"]
+        user_source = "env:DRONGO_PROFILE"
+        _require_defined_profile(config, user_profile_name, source=user_source)
+    else:
+        trusted_profile = lookup_trusted_workspace_profile(state_dir, workspace_dir)
+        if trusted_profile is not None:
+            user_profile_name = trusted_profile
+            user_source = "trusted-workspaces.json"
+            _require_defined_profile(config, user_profile_name, source=user_source)
+        else:
+            user_profile_name = config.defaults.profile
+            user_source = "defaults.profile"
+            _require_defined_profile(config, user_profile_name, source=user_source)
+
+    user_policy = config.profiles[user_profile_name].to_policy()
+
+    ws_path = find_workspace_config(workspace_dir, home=home_dir)
+    ws_config: WorkspaceConfig | None = None
+    ws_policy = None
+    ws_profile_name: str | None = None
+    extra_deny: tuple[str, ...] = ()
+
+    if ws_path is not None:
+        ws_config = load_workspace_config(ws_path)
+        extra_deny = ws_config.extra_deny
+        if ws_config.profile is not None:
+            _require_defined_profile(
+                config,
+                ws_config.profile,
+                source=f"workspace:{ws_path}",
+            )
+            ws_profile_name = ws_config.profile
+            ws_policy = config.profiles[ws_profile_name].to_policy()
+
+    effective_policy = EffectivePolicy(
+        user_profile=user_policy,
+        workspace_profile=ws_policy,
+        extra_deny=extra_deny,
+    )
+
+    return ResolvedEffectiveConfig(
+        workspace_dir=workspace_dir,
+        workspace_config=ws_config,
+        user_profile_name=user_profile_name,
+        user_profile_source=user_source,
+        workspace_profile_name=ws_profile_name,
+        effective_policy=effective_policy,
+    )

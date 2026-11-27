@@ -1,0 +1,73 @@
+# Drongo 威胁模型（Threat Model — M00 Freeze）
+
+> 唯一事实来源：[`SPEC-v0.1.md`](SPEC-v0.1.md)（v0.1.1 冻结基线）。所有不变量编号引用 [`SECURITY_INVARIANTS.md`](SECURITY_INVARIANTS.md)，验收项编号引用 [`ACCEPTANCE_TESTS.md`](ACCEPTANCE_TESTS.md)。
+
+## 1. 系统资产与信任边界
+
+### 1.1 核心保护资产
+1. **工具调用边界与 Profile 最小权限**：确保 AI 客户端仅能调用用户显式授权且经过锁定验证的工具。
+2. **宿主机凭证与本机文件秘密**：宿主机环境变量、`secrets` 引用源、客户端配置内现存明文凭证与备份文件。
+3. **跨机同步与本地客户端配置完整性**：`drongo.yaml`、`drongo.lock` 以及 Codex（`config.toml`）、Claude Code（`.claude.json`）、VS Code（`mcp.json`）中的用户数据与托管条目。
+4. **运行时状态机与协议通道真实性**：客户端与上游 MCP Server 之间的初始化版本、请求 ID 归属、工具列表完整性与反向请求边界。
+
+### 1.2 信任边界模型
+
+```text
+[AI Client (Codex / Claude Code / VS Code)]
+       │  (stdio JSON-RPC 2.0, unverified client input)
+       ▼
+═════════════════ TRUST BOUNDARY A: Data Plane Gateway ═════════════════
+  drongo wrap (protocol + transport + runtime FSM + stateless policy)
+       │  ▲  - Reads DRONGO_HOME (trusted control plane)
+       │  │  - Reads DRONGO_STATE_DIR (0700/0600 local trust & lock state)
+       │  │  - Intersects Untrusted Repo .drongo.yaml (no allow, <= P_user)
+       ▼  │  (scrubbed env_allowlist, new POSIX session, 16MB frame cap)
+═════════════════ TRUST BOUNDARY B: Untrusted Upstream ═════════════════
+[Upstream MCP Server Subprocess]
+  - Unsandboxed host user privileges in v0.1 (Explicit Non-Guarantee)
+  - May poison tool schemas, send list_changed bursts, reverse-call, or hang
+```
+
+## 2. 明确不保证项（Explicit Non-Guarantees）
+
+`v0.1` 在架构边界上明确**不提供**以下保证，文档与提示中 **MUST NOT** 误导用户：
+
+1. **无语义裁判与不可撤回**：不使用 LLM 判定参数语义恶意性；已放行并发往上游的 **in-flight 请求无法撤销**。
+2. **锁文件与在线探针边界**：`drongo.lock` 仅证明“已锁定对象未漂移”，不证明上游源码无恶意；在线执行 `plan / lock / verify` 探测即实际执行上游命令，因此必须经过显式信任确认。
+3. **无 OS 级进程沙箱（归属 `v0.5`）**：上游 Server 仍以宿主机当前用户身份运行，仍可读取用户目录敏感文件（如 `~/.ssh`、`~/.aws`、`~/.netrc`）及发起外网请求，且本地路径参数存在 TOCTOU 风险。
+4. **跨客户端非严格 ACID**：`drongo sync --all` 是“单文件 `os.replace()` 原子替换 + 补偿事务 Journal 崩溃恢复”，不构成跨多文件的严格 ACID 事务，无法阻止不遵守 `sync.lock` 的外部进程在 CAS 检查与替换极窄窗口内写入。
+
+## 3. 威胁目录（Threat Catalog：`T-01` ~ `T-11`）
+
+| 威胁 ID | 威胁类别与攻击面 | 攻击手法描述 | 缓解不变量 | 验收用例 |
+| --- | --- | --- | --- | --- |
+| **T-01** | 工具投毒、Schema 走私与 Rug Pull | 上游篡改工具描述（如末尾追加 `U+200B`）、打乱 `inputSchema` 键序、隐藏变更在第 3 页分页结果、在扩展字段夹带指令，或会话中途发 `list_changed` 动态更换工具定义 | `INV-07`, `INV-11` | `GT-01`, `GT-02`, `GT-03`, `GT-24` |
+| **T-02** | 策略绕过与隐藏工具直调 | 客户端跳过 `tools/list` 直接对未放行/未锁定工具发起 `tools/call`，或利用 `default` Profile 中的通配拒绝写法导致隐式规则失效 | `INV-01`, `INV-02` | `GT-04`, `GT-16` |
+| **T-03** | 恶意工作区 `.drongo.yaml` 提权 | 克隆不可信外部仓库后，仓库内 `.drongo.yaml` 声明 `profile: admin` 或非法嵌入 `allow: ["*"]` 企图扩大权限 | `INV-03`, `INV-04` | `GT-05`, `GT-17` |
+| **T-04** | 启动配置、环境变量与命令劫持 | 静默改写 `env`（如 `MCP_FS_READONLY: true → false`）、篡改 `secrets` 引用名、注入非法占位符或同机 `PATH` 劫持替换可执行文件 | `INV-04`, `INV-05` | `GT-06`, `GT-18`, `GT-19` |
+| **T-05** | 未授权探针执行与虚假 L2 保障 | 在未知或被篡改的 `l1_launch_hash` 上直接运行 `plan / lock / verify` 导致误执行恶意命令，或把包版本固定伪装成不可变制品哈希 | `INV-06` | M03 Trust-Gate / L2 专项检查 |
+| **T-06** | 运行时 FSM 竞态与通知风暴 | 在 `VERIFYING_INITIAL` 或 `REVERIFYING` 窗口抢先发送 `tools/call`，或连续注入多个 `notifications/tools/list_changed` 制造并发探针竞态 | `INV-11` | `GT-20`, `GT-21`, `GT-22` |
+| **T-07** | JSON-RPC ID 碰撞与串包攻击 | 恶意客户端构造与内部探针相同的数字 ID 或 `__drongo_*` 前缀 ID，诱使网关将内部探测响应或跨请求响应错配回客户端 | `INV-10`, `INV-12` | `GT-23` |
+| **T-08** | 未覆盖协议通道与服务端反向劫持 | 客户端调用未开放方法（如 `resources/read`、`prompts/get`）、恶意上游发起 `sampling/createMessage` / `elicitation/create` / `roots/list` 反向劫持，或协商白名单外协议版本 | `INV-08`, `INV-09` | `GT-25`, `GT-26`, `GT-30` |
+| **T-09** | 宿主机环境变量泄漏与僵尸进程/帧 DoS | 上游继承宿主机无关敏感环境变量；探针卡死并忽略 `SIGTERM` 留下孤儿孙进程；超大帧触发 64 KB 截断或无上限内存 DoS | `INV-12`, `INV-13` | `GT-07`, `GT-08` |
+| **T-10** | 多客户端配置破坏、CAS 竞态与崩溃不一致 | 同步破坏非托管配置/注释（Codex TOML / Claude JSON / VS Code JSONC）、覆盖外部篡改条目、多客户端半途失败或 `SIGKILL` 崩溃、恢复时盲目覆盖崩溃后人工编辑 | `INV-14`, `INV-15`, `INV-16` | `GT-09`, `GT-10`, `GT-11`, `GT-12`, `GT-13`, `GT-14`, `GT-27`, `GT-28` |
+| **T-11** | 秘密与凭据外泄（文件权限 / 输出 / 异常） | 本机备份文件权限过宽被同机其他账户读取，或 `plan --verbose` / `--json` / `audit.jsonl` / 异常堆栈泄露未托管条目的明文密钥 | `INV-17` | `GT-15`, `GT-29` |
+
+## 4. 全量映射矩阵（Threat ↔ Invariant ↔ Golden Test）
+
+下表将全部 30 项 Golden Tests（`GT-01` ~ `GT-30`）反向锚定到威胁目录与安全不变量，确保无任何孤立威胁或未映射测试：
+
+| 威胁 ID | 关联不变量 | 覆盖的 Golden Tests | 里程碑门禁 |
+| --- | --- | --- | --- |
+| `T-01` | `INV-07`, `INV-11` | `GT-01`, `GT-02`, `GT-03`, `GT-24` | `M03`, `M04` |
+| `T-02` | `INV-01`, `INV-02` | `GT-04`, `GT-16` | `M01`, `M04` |
+| `T-03` | `INV-03`, `INV-04` | `GT-05`, `GT-17` | `M01` |
+| `T-04` | `INV-04`, `INV-05` | `GT-06`, `GT-18`, `GT-19` | `M03` |
+| `T-05` | `INV-06` | M03 Trust-Gate（Exit `6`）与 4 级 L2 输出验收 | `M03` |
+| `T-06` | `INV-11` | `GT-20`, `GT-21`, `GT-22` | `M04` |
+| `T-07` | `INV-10`, `INV-12` | `GT-23` | `M02` |
+| `T-08` | `INV-08`, `INV-09` | `GT-25`, `GT-26`, `GT-30` | `M02` |
+| `T-09` | `INV-12`, `INV-13` | `GT-07`, `GT-08` | `M02` |
+| `T-10` | `INV-14`, `INV-15`, `INV-16` | `GT-09`, `GT-10`, `GT-11`, `GT-12`, `GT-13`, `GT-14`, `GT-27`, `GT-28` | `M05` |
+| `T-11` | `INV-17` | `GT-15`, `GT-29` | `M05` |
+| 架构与模块边界 | `INV-18` | `scripts/check_dependencies.py`（全里程碑 CI 静态门禁） | `M00` ~ `M06` |

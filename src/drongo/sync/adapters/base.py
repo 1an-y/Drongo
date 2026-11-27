@@ -1,0 +1,126 @@
+"""Adapter contract: how the ownership matrix sees and edits one client configuration file.
+
+An adapter never decides *whether* an entry changes; the engine does that. It only knows
+how a particular client formats its file, and how to read, write and remove one entry
+while leaving everything else in the file exactly as it was.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Sequence
+from typing import Any, ClassVar
+
+from drongo.config import ClientConfig, ServerConfig
+from drongo.sync.errors import SyncValidationError
+
+#: What every managed entry launches: the proxy, never the upstream itself.
+PROXY_COMMAND = "drongo"
+UPSTREAM_FIELDS = frozenset({
+    "cwd", "env", "headers", "url", "http_headers", "env_http_headers", "bearer_token_env_var",
+})
+PROXY_SUBCOMMAND = "wrap"
+
+#: Host variables the proxy process itself needs, by name only. They let it find its
+#: configuration and state the same way it would from an interactive shell.
+PROXY_ENV_VARS: tuple[str, ...] = (
+    "HOME",
+    "PATH",
+    "DRONGO_HOME",
+    "DRONGO_STATE_DIR",
+    "DRONGO_PROFILE",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+)
+
+
+def proxy_args(server: str) -> list[str]:
+    """The arguments every managed entry carries after the command."""
+    return [PROXY_SUBCOMMAND, server]
+
+
+def looks_managed(entry: Any) -> bool:
+    """True when an entry already launches `drongo wrap ...`, whoever wrote it."""
+    return (
+        isinstance(entry, dict)
+        and entry.get("command") == PROXY_COMMAND
+        and isinstance(entry.get("args"), list)
+        and entry["args"][:1] == [PROXY_SUBCOMMAND]
+    )
+
+
+def proxy_env_vars(server: ServerConfig) -> list[str]:
+    """Host variable names the proxy and the upstream need, sorted and without duplicates.
+
+    Names only: the proxy copies allow-listed variables and resolves secret references
+    from its own environment, so it must be started with those names available.
+    """
+    secret_names = {ref[4:] for ref in server.secrets.values() if ref.startswith("env:")}
+    return sorted(set(server.env_allowlist) | secret_names | set(PROXY_ENV_VARS))
+
+
+class ClientAdapter(ABC):
+    """Reads and edits the MCP section of one client's configuration file."""
+
+    #: The `adapter:` value in drongo.yaml that selects this adapter.
+    name: ClassVar[str]
+    #: True when a new file may only be created inside an already existing directory.
+    create_needs_parent: ClassVar[bool] = False
+
+    # -- document level ---------------------------------------------------------
+
+    @abstractmethod
+    def parse(self, data: bytes) -> Any:
+        """Parse the whole file; raises SyncValidationError when it cannot be understood."""
+
+    @abstractmethod
+    def empty_document(self) -> Any:
+        """A document for a file that does not exist yet."""
+
+    @abstractmethod
+    def serialize(self, document: Any) -> bytes:
+        """Render the document back to bytes, validating the result before returning it."""
+
+    # -- entry level --------------------------------------------------------------
+
+    @abstractmethod
+    def get_entry(self, document: Any, server: str) -> Any | None:
+        """The entry named `server` as plain Python values, or None when there is none."""
+
+    @abstractmethod
+    def entries(self, document: Any) -> dict[str, Any]:
+        """Every entry in the client's MCP section, as plain Python values."""
+
+    @abstractmethod
+    def set_entry(
+        self, document: Any, server: str, declared: dict[str, Any], *, replace: bool = False
+    ) -> None:
+        """Insert the entry, or update it in place keeping whatever keys the user added.
+
+        With `replace`, an existing entry is swapped for `declared` whole: used when a
+        tampered entry is overwritten with --force, so that nothing of it remains.
+        """
+
+    @abstractmethod
+    def remove_entry(self, document: Any, server: str) -> bool:
+        """Delete the entry; False when it was not there."""
+
+    @abstractmethod
+    def declared_entry(self, server: str, env_vars: Sequence[str] = ()) -> dict[str, Any]:
+        """The entry Drongo would write for `server`: only the proxy launch command."""
+
+
+def make_adapter(client: ClientConfig) -> ClientAdapter:
+    """Build the adapter a client's `adapter:` setting asks for."""
+    from drongo.sync.adapters.codex_toml import CodexTomlAdapter
+    from drongo.sync.adapters.json_clients import ClaudeCodeAdapter, VscodeMcpJsonAdapter
+
+    if client.adapter == CodexTomlAdapter.name:
+        return CodexTomlAdapter()
+    if client.adapter == ClaudeCodeAdapter.name:
+        return ClaudeCodeAdapter()
+    if client.adapter == VscodeMcpJsonAdapter.name:
+        return VscodeMcpJsonAdapter(root_key=client.root_key or VscodeMcpJsonAdapter.default_root_key)
+    raise SyncValidationError(
+        f"Client '{client.name}' uses unsupported adapter '{client.adapter}'."
+    )

@@ -1,0 +1,451 @@
+"""CLI entrypoint and command dispatch (init, import, trust, lock, plan, sync, verify, tokens, wrap, audit, hub)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import sys
+import traceback
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+from drongo import __version__
+from drongo.cli.audit import run_audit
+from drongo.cli.import_cmd import run_import
+from drongo.cli.lock import run_lock
+from drongo.cli.plan import run_plan
+from drongo.cli.probe import ProbeFailureError
+from drongo.cli.servers import run_trust_server
+from drongo.cli.sync_cmd import SyncOptions, run_sync
+from drongo.cli.tokens import run_tokens
+from drongo.cli.verify import run_verify
+from drongo.cli.wrap import run_wrap
+from drongo.config import (
+    EXIT_CONFIG_ERROR,
+    EXIT_OK,
+    EXIT_PROBE_TIMEOUT,
+    ConfigError,
+    init_config,
+    load_config,
+    resolve_drongo_home,
+    resolve_drongo_state_dir,
+    trust_workspace,
+)
+from drongo.integrity import IntegrityError
+from drongo.process import ProcessTimeoutError
+from drongo.storage import scrub_text
+from drongo.sync.errors import SyncError
+
+#: Not in the per-command contract: an uncaught exception is a bug, and Ctrl-C is 128 + SIGINT.
+EXIT_INTERNAL_ERROR = 70
+EXIT_INTERRUPTED = 130
+
+HUB_NOTICE = (
+    "drongo hub is not implemented yet (v0.3 placeholder).\n"
+    "v0.3 will introduce `drongod`, a long-running daemon that owns shared upstream\n"
+    "connections, the approval workflow and session-level drift locks for every client.\n"
+    "In v0.1 each session runs through the per-process stdio proxy: `drongo wrap <server>`."
+)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the argument parser for the drongo CLI."""
+    parser = argparse.ArgumentParser(
+        prog="drongo",
+        description="Declarative MCP control plane and runtime security gateway.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    init_parser = subparsers.add_parser(
+        "init",
+        help="Initialize DRONGO_HOME with a minimal valid drongo.yaml.",
+    )
+    init_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing drongo.yaml.",
+    )
+
+    import_parser = subparsers.add_parser(
+        "import",
+        help="Turn a client's MCP entries into a draft for the servers in drongo.yaml.",
+    )
+    import_parser.add_argument(
+        "--client",
+        required=True,
+        metavar="NAME",
+        help="Client file to read, as named under `clients:` in drongo.yaml.",
+    )
+    import_parser.add_argument(
+        "--write",
+        action="store_true",
+        help="Merge the draft into drongo.yaml instead of printing it.",
+    )
+
+    plan_parser = subparsers.add_parser(
+        "plan",
+        help="Show what `drongo lock` and `drongo sync` would change (writes nothing).",
+    )
+    plan_parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Print the plan as one JSON document instead of text.",
+    )
+    plan_parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Also list the entries that would not change, and show each entry masked.",
+    )
+    plan_parser.add_argument(
+        "--trust-new",
+        action="store_true",
+        dest="trust_new",
+        help="Consent to probing servers whose current l1_launch_hash is not trusted yet.",
+    )
+
+    trust_parser = subparsers.add_parser(
+        "trust",
+        help="Explicitly authorize trusted workspaces or upstream servers.",
+    )
+    trust_sub = trust_parser.add_subparsers(dest="trust_target", required=True)
+
+    trust_ws_parser = trust_sub.add_parser(
+        "workspace",
+        help="Bind a workspace directory to a maximum profile cap (P_user).",
+    )
+    trust_ws_parser.add_argument("path", help="Workspace directory path.")
+    trust_ws_parser.add_argument(
+        "--max-profile",
+        required=True,
+        dest="max_profile",
+        help="Maximum profile name granted to this workspace.",
+    )
+
+    trust_srv_parser = trust_sub.add_parser(
+        "server",
+        help="Authorize online probing for a configured server.",
+    )
+    trust_srv_parser.add_argument("name", help="Server name defined in drongo.yaml.")
+
+    lock_parser = subparsers.add_parser(
+        "lock",
+        help="Probe trusted servers and atomically update drongo.lock.",
+    )
+    lock_parser.add_argument(
+        "--server",
+        default=None,
+        help="Lock only this server (default: every server in drongo.yaml).",
+    )
+    lock_parser.add_argument(
+        "--trust-new",
+        action="store_true",
+        dest="trust_new",
+        help="Consent to probing servers whose current l1_launch_hash is not trusted yet.",
+    )
+
+    verify_parser = subparsers.add_parser(
+        "verify",
+        help="Verify servers against drongo.lock (L1 offline, L2/L3/L4 online).",
+    )
+    verify_parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Skip online probing entirely (no upstream subprocess is started).",
+    )
+    verify_parser.add_argument(
+        "--trust-local-exec",
+        action="store_true",
+        dest="trust_local_exec",
+        help="Record local-exec pins for servers that have none, if verification passes.",
+    )
+
+    tokens_parser = subparsers.add_parser(
+        "tokens",
+        help="Estimate tool definition tokens offline from drongo.lock.",
+    )
+    tokens_parser.add_argument(
+        "--profile",
+        default=None,
+        help="Profile used for the pruned estimate (default: current effective profile).",
+    )
+
+    wrap_parser = subparsers.add_parser(
+        "wrap",
+        help="Run the stdio interception proxy for one server.",
+    )
+    wrap_parser.add_argument("server", help="Server name defined in drongo.yaml.")
+    wrap_parser.add_argument(
+        "--profile",
+        default=None,
+        help="User-level profile cap (P_user); the workspace config can only narrow it.",
+    )
+
+    audit_parser = subparsers.add_parser(
+        "audit",
+        help="Show the structured audit log (audit.jsonl).",
+    )
+    audit_parser.add_argument(
+        "--tail",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Show only the last N records.",
+    )
+    audit_parser.add_argument(
+        "--denied-only",
+        action="store_true",
+        dest="denied_only",
+        help="Show only denied or blocked events.",
+    )
+
+    sync_parser = subparsers.add_parser(
+        "sync",
+        help="Write the managed entries into the client files, or recover / roll back a sync.",
+    )
+    # Scope is checked by SyncOptions, so that a wrong combination is a validation error (3)
+    # with a plain message, like every other one, and not an argparse usage error.
+    sync_parser.add_argument(
+        "--client",
+        default=None,
+        metavar="NAME",
+        help="Sync only this client (with --rollback: roll back only this client's file).",
+    )
+    sync_parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Sync every client that is enabled in drongo.yaml (the default).",
+    )
+    sync_parser.add_argument(
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        help="Print what would be written and write nothing.",
+    )
+    sync_parser.add_argument(
+        "--create-missing",
+        dest="create_missing",
+        action="store_true",
+        help="Create a client file that does not exist yet (0600).",
+    )
+    sync_parser.add_argument(
+        "--adopt",
+        action="store_true",
+        help="Take over unmanaged entries defined in drongo.yaml and clear their old launch settings.",
+    )
+    sync_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite entries that were changed outside Drongo (sync), or restore a backup "
+        "over a file that changed afterwards (--recover, --rollback).",
+    )
+    sync_parser.add_argument(
+        "--detach",
+        action="store_true",
+        help="Stop managing entries that were removed from drongo.yaml and changed afterwards.",
+    )
+    sync_parser.add_argument(
+        "--recover",
+        action="store_true",
+        help="Finish a sync a crashed run left behind: put its files back and close the journal.",
+    )
+    sync_parser.add_argument(
+        "--abandon",
+        action="store_true",
+        help="With --recover: keep the files as they are now instead of putting them back.",
+    )
+    sync_parser.add_argument(
+        "--rollback",
+        action="store_true",
+        help="Put the files of the last committed sync back to what they were before it.",
+    )
+    sync_parser.add_argument(
+        "--tx",
+        default=None,
+        metavar="ID",
+        help="With --rollback: the committed transaction to roll back (default: the latest).",
+    )
+
+    subparsers.add_parser(
+        "hub",
+        help="v0.3 drongod daemon placeholder (not implemented in v0.1).",
+    )
+
+    return parser
+
+
+def _fail(exc: BaseException, code: int | None = None) -> int:
+    """Report an error the way every command does; the message is scrubbed of known secrets."""
+    print(f"drongo: error: {scrub_text(str(exc))}", file=sys.stderr)
+    for client, lines in getattr(exc, "drift", {}).items():
+        print(f"  how '{client}' differs from the backup of its original (names only):", file=sys.stderr)
+        for line in lines:
+            print(f"    - {scrub_text(line)}", file=sys.stderr)
+    return code if code is not None else getattr(exc, "exit_code", EXIT_CONFIG_ERROR)
+
+
+def report_unexpected(exc: BaseException) -> int:
+    """An uncaught exception is a bug: show its traceback with every known secret masked."""
+    text = scrub_text("".join(traceback.format_exception(exc))).rstrip()
+    print(
+        f"drongo: internal error (exit code {EXIT_INTERNAL_ERROR}); this is a bug in drongo:\n{text}",
+        file=sys.stderr,
+    )
+    return EXIT_INTERNAL_ERROR
+
+
+def run_cli(
+    argv: Sequence[str] | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
+) -> int:
+    """Parse CLI arguments, execute the command, and return the standardized exit code."""
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    drongo_home = resolve_drongo_home(env)
+    state_dir = resolve_drongo_state_dir(env)
+
+    try:
+        if args.command == "init":
+            config_path = init_config(drongo_home, force=bool(args.force))
+            print(f"Initialized Drongo configuration at {config_path}")
+            return EXIT_OK
+
+        if args.command == "import":
+            return run_import(
+                drongo_home=drongo_home,
+                state_dir=state_dir,
+                env=env,
+                cwd=cwd,
+                client_name=args.client,
+                write=bool(args.write),
+            )
+
+        if args.command == "plan":
+            return run_plan(
+                drongo_home=drongo_home,
+                state_dir=state_dir,
+                env=env,
+                cwd=cwd,
+                as_json=bool(args.as_json),
+                verbose=bool(args.verbose),
+                trust_new=bool(args.trust_new),
+            )
+
+        if args.command == "sync":
+            return run_sync(
+                drongo_home=drongo_home,
+                state_dir=state_dir,
+                env=env,
+                cwd=cwd,
+                options=SyncOptions(
+                    client=args.client,
+                    all_clients=bool(args.all),
+                    dry_run=bool(args.dry_run),
+                    create_missing=bool(args.create_missing),
+                    adopt=bool(args.adopt),
+                    force=bool(args.force),
+                    detach=bool(args.detach),
+                    recover=bool(args.recover),
+                    abandon=bool(args.abandon),
+                    rollback=bool(args.rollback),
+                    tx_id=args.tx,
+                ),
+            )
+
+        if args.command == "trust":
+            if args.trust_target == "workspace":
+                config = load_config(drongo_home / "drongo.yaml", env=env)
+                bound_path = trust_workspace(
+                    state_dir,
+                    Path(args.path),
+                    args.max_profile,
+                    config,
+                )
+                print(
+                    f"Trusted workspace {bound_path} with max-profile '{args.max_profile}'"
+                )
+                return EXIT_OK
+
+            if args.trust_target == "server":
+                return run_trust_server(
+                    drongo_home=drongo_home,
+                    state_dir=state_dir,
+                    env=env,
+                    server_name=args.name,
+                )
+
+        if args.command == "lock":
+            return run_lock(
+                drongo_home=drongo_home,
+                state_dir=state_dir,
+                env=env,
+                server_name=args.server,
+                trust_new=bool(args.trust_new),
+            )
+
+        if args.command == "verify":
+            return run_verify(
+                drongo_home=drongo_home,
+                state_dir=state_dir,
+                env=env,
+                offline=bool(args.offline),
+                trust_local_exec=bool(args.trust_local_exec),
+            )
+
+        if args.command == "tokens":
+            return run_tokens(
+                drongo_home=drongo_home,
+                env=env,
+                profile=args.profile,
+            )
+
+        if args.command == "wrap":
+            return asyncio.run(
+                run_wrap(
+                    drongo_home=drongo_home,
+                    state_dir=state_dir,
+                    env=env,
+                    server_name=args.server,
+                    profile=args.profile,
+                )
+            )
+
+        if args.command == "audit":
+            return run_audit(
+                drongo_home=drongo_home,
+                env=env,
+                tail=args.tail,
+                denied_only=bool(args.denied_only),
+            )
+
+        if args.command == "hub":
+            print(HUB_NOTICE)
+            return EXIT_OK
+
+        raise ConfigError(f"Unsupported command: {args.command}")
+    except ConfigError as exc:
+        return _fail(exc)
+    except IntegrityError as exc:
+        return _fail(exc, exc.exit_code)
+    except SyncError as exc:
+        return _fail(exc, exc.exit_code)
+    except (ProbeFailureError, ProcessTimeoutError) as exc:
+        return _fail(exc, EXIT_PROBE_TIMEOUT)
+    except OSError as exc:
+        return _fail(exc, EXIT_CONFIG_ERROR)
+
+
+def main() -> None:
+    """Console script entrypoint."""
+    try:
+        code = run_cli()
+    except KeyboardInterrupt:
+        print("drongo: interrupted", file=sys.stderr)
+        code = EXIT_INTERRUPTED
+    except Exception as exc:
+        code = report_unexpected(exc)
+    raise SystemExit(code)

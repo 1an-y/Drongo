@@ -1,0 +1,110 @@
+# Drongo 架构设计说明（Architecture — M00 Freeze）
+
+> 唯一事实来源：[`SPEC-v0.1.md`](SPEC-v0.1.md)（v0.1.1 冻结基线）。本文档中的 **MUST**、**MUST NOT**、**SHOULD**、**MAY** 遵循 RFC 2119 语义。
+
+## 1. 系统定位与逻辑分层
+
+Drongo 是面向 AI Agent 的声明式 MCP（Model Context Protocol）控制面与运行时安全网关，核心理念为 **Unify**（统一配置与管理）、**Verify**（完整性与可复现性）与 **Protect**（运行时安全治理）。
+
+`v0.1` 采用跨机器 Git 同步控制面 + 无常驻 `stdio` 数据面代理架构（`v0.3` 演进为 `drongod`），逻辑上严格解耦为三层：
+
+1. **Control Plane（控制面）**：承载 `init`、`import`、`trust`、`plan`、`lock`、`sync`、`verify`、`tokens`，发布声明式配置、锁文件与客户端补丁。**运行时请求处理 MUST NOT 依赖控制面。**
+2. **Data Plane（数据面）**：由 `drongo wrap` 承载，内部严格拆分为：
+   - **Stateless Policy Engine（无状态策略引擎）**：纯函数权限判定，零磁盘、零网络、零可变状态依赖。
+   - **Stateful Runtime（有状态运行时）**：承载 `ServerRuntimeState` 有限状态机、全量双向 `RequestRegistry` 与会话级漂移锁。
+   - **Storage Interface（存储抽象）**：`StateStore`（权威状态，v0.1 为内存/本机状态文件）与 `AuditSink`（只追加 `0600` JSONL 审计流）物理分离。
+3. **Transport Layer（传输层）**：`v0.1` 仅实现 `stdio` JSON-RPC 2.0 全双工帧代理（单帧硬上限 16 MB）。
+
+## 2. 安全边界与明确不保证项（Explicit Non-Guarantees）
+
+| 维度 | `v0.1` 明确保证 | `v0.1` 明确**不保证**（严禁夸大宣传） |
+| --- | --- | --- |
+| **协议边界** | 通过 Method Policy Matrix 管控全部客户端与服务端 MCP 方法；强制工具双重过滤与默认拒绝 | 不使用 LLM 做语义安全裁判；已发往上游的 **in-flight 请求无法撤销** |
+| **供应链边界** | 锁定 L1 跨平台配置与 L3/L4 能力快照；按四级保障度如实汇报 L2 状态 | 锁文件仅证明“已锁定对象未漂移”，不证明源码无恶意；**在线执行 `plan / lock / verify` 探测即执行上游代码**，需显式信任确认 |
+| **进程与凭证边界** | `env_allowlist` 阻断父进程无关环境变量隐式继承；POSIX 进程组回收防孙进程残留 | **不提供 OS 级进程沙箱**（归属 `v0.5`）：上游 Server 仍以当前宿主机用户身份运行，**仍可读取宿主机用户文件**（如 `~/.ssh`、`~/.aws`、`~/.netrc`）及发起外网请求，且存在路径 TOCTOU 风险 |
+| **多客户端同步边界** | 单文件 `os.replace()` 原子替换 + 补偿事务 Journal 崩溃恢复 | **不构成跨多文件的严格 ACID 事务**；无法阻止不遵守 `sync.lock` 的外部进程（如运行中的 Claude Code）在 CAS 检查与替换之间的极窄窗口内写入 |
+
+## 3. 十模块目录结构与职责
+
+源码严格落在 `src/drongo/` 下的 10 个子包中，不预先编写 `v0.2` 审批流或 `v0.3` Hub 的冗余接口：
+
+| 模块 | 职责边界 | 第三方依赖限制 |
+| --- | --- | --- |
+| `cli` | CLI 命令入口、退出码映射、`wrap` 与在线探测的模块编排 | 仅标准库 |
+| `config` | `drongo.yaml` / `.drongo.yaml` 严格解析、4 变量白名单展开、`trusted-workspaces.json` 绑定、$P_{\text{eff}}$ 交集与 `env:` 引用解析 | 仅 `pyyaml` |
+| `integrity` | L1–L4 `drongo.lock` 计算与校验、RFC 8785 JCS 规范化、全分页工具聚合、L2 四级保障等级、探针信任门禁检查、启发式告警与 Token 估算 | 仅 `rfc8785` |
+| `policy` | 纯函数 `PolicyEngine`（显式 `deny` → 显式 `allow` → 内置默认 `DENY`）、非回溯安全 Glob（严禁任何磁盘/网络/系统 I/O） | 仅标准库 |
+| `protocol` | JSON-RPC 2.0 帧/消息模型、`SUPPORTED_PROTOCOL_VERSIONS` 白名单、双向 Method Policy Matrix、标准化拦截错误码（`-32001`..`-32009`） | 仅标准库 |
+| `runtime` | `ServerRuntimeState` 有限状态机、全量双向 `RequestRegistry`、`tools/list` 双重过滤、`list_changed` 并发串行重检（`reverify_dirty`） | 仅标准库 |
+| `transport` | `stdio` 大帧（16 MB 上限，严禁默认 64 KB 缓冲区）全双工读写与 `stderr` 隔离（`stdout` 严禁输出非 JSON-RPC 字节） | 仅标准库 |
+| `process` | `env_allowlist` 净化、`start_new_session=True` 独立进程组（严禁 `preexec_fn`）、两级 Watchdog（`SIGTERM` → 1s → `SIGKILL`） | 仅标准库 |
+| `sync` | Codex / Claude Code / VS Code 适配器、10 场景完整所有权矩阵、CAS SHA-256 校验、补偿事务日志 `sync-journal.json` 与敏感值脱敏 | 仅 `tomlkit`、`rfc8785` |
+| `storage` | 物理分离的 `StateStore`（权威状态）与 `AuditSink`（`0600` JSONL 只追加审计流） | 仅标准库 |
+
+## 4. 严格单向依赖矩阵（DAG）
+
+`scripts/check_dependencies.py` 静态校验以下直接与传递依赖关系：
+
+| 源模块 | 允许导入的内部 `drongo.*` 模块 | 明确禁止到达的模块（含传递依赖） |
+| --- | --- | --- |
+| `protocol` | `∅` | 所有其他内部模块 |
+| `storage` | `∅` | 所有其他内部模块（且内部 `audit` 与 `state` 禁止互导） |
+| `policy` | `∅` | `storage`、`runtime`、`transport`、`process`（及一切其他模块与 I/O 标准库） |
+| `process` | `∅` | 所有其他内部模块 |
+| `transport` | `protocol` | `runtime`、`integrity`、`sync`、`config`、`policy`、`process`、`storage`、`cli` |
+| `config` | `policy`、`storage` | `runtime`、`transport`、`process`、`integrity`、`sync`、`cli` |
+| `integrity` | `config`、`policy`、`protocol`、`storage` | `runtime`、`transport`、`process`、`sync`、`cli` |
+| `sync` | `config`、`integrity`、`storage` | `runtime`、`transport`、`process`、`cli` |
+| `runtime` | `config`、`integrity`、`policy`、`protocol`、`storage` | `transport`、`cli`、`sync`、`process` |
+| `cli` | `config`、`integrity`、`policy`、`protocol`、`runtime`、`transport`、`process`、`sync`、`storage` | 无（最顶层编排入口） |
+
+```text
+          cli
+   ┌───────┼────────┬────────┐
+   ▼       ▼        ▼        ▼
+runtime   sync   transport  process
+   │  \    │        │
+   │   ▼   ▼        │
+   │  integrity     │
+   │   /   │   \    │
+   ▼  ▼    ▼    ▼   ▼
+  config  policy protocol
+     \     /
+      ▼   ▼
+     storage  (audit ⊥ state)
+```
+
+> **设计说明**：`integrity` 不直接导入 `transport` 与 `process`；在线探测（`plan / lock / verify`）由 `cli` 组合 `process` + `transport` + `integrity` 注入帧传输能力执行，从而保证 `runtime` 与 `sync` 在传递依赖上也绝不耦合 `transport` 或 `process`。
+
+## 5. 目录隔离与私有权限约束
+
+| 目录/文件 | 环境变量与默认路径 | 权限要求 | 用途与同步属性 |
+| --- | --- | --- | --- |
+| 控制面目录 | `DRONGO_HOME`（默认 `${XDG_CONFIG_HOME}/drongo/`，回退 `${HOME}/.config/drongo/`） | 标准目录权限 | 存放 `drongo.yaml`、`drongo.lock`（确定性 JSON，支持 Git 跨机同步） |
+| 本机状态目录 | `DRONGO_STATE_DIR`（默认 `${XDG_STATE_HOME}/drongo/`，回退 `${HOME}/.local/state/drongo/`） | **MUST** 为 `0700` | 存放本机独占状态与敏感备份，禁止跨机提交 |
+| 备份目录 | `${DRONGO_STATE_DIR}/backups/` | **MUST** 为 `0700` | 存放同步前客户端原配置备份 |
+| 状态与审计文件 | `sync-state.json`、`sync-journal.json`、`sync.lock`、`trusted-workspaces.json`、`trusted-servers.json`、`local-exec-pins.json`、`audit.jsonl`、`backups/*` | **MUST** 为 `0600` | 防止备份中的客户端明文凭证、互斥锁或本机信任表被同机其他账户读写 |
+
+## 6. CLI 契约与退出码汇总
+
+| 命令 | 职责 | 退出码契约 |
+| --- | --- | --- |
+| `drongo init [--force]` | 初始化 `DRONGO_HOME` 与最小合法 `drongo.yaml` | `0` 成功，`3` 已存在且无 `--force` |
+| `drongo import --client <name> [--write]` | 从现有客户端提取 Server 草案（默认输出 `stdout`，`--write` 合并入 `drongo.yaml`，明文转 `env:` 引用） | `0` 成功，`3` 源文件解析失败 |
+| `drongo trust server <name>` | 授权首次在线探测指定 Server（按当前 `l1_launch_hash` 登记，并登记本机执行体指纹） | `0` 成功，`3` 配置不存在 |
+| `drongo trust workspace <path> --max-profile <name>` | 建立可信工作区绑定（授予 $P_{\text{user}}$ 上限） | `0` 成功，`3` 路径或 Profile 无效 |
+| `drongo plan [--json] [--verbose] [--trust-new]` | 在线探测（仅限已信任 Server）并展示 Lockfile 漂移与同步 Diff | `0` 无变更，`2` 有变更/漂移，`4` 探针超时，`5` 存在冲突，`6` 含未授权探针 |
+| `drongo lock [--server <name>] [--trust-new]` | 执行探测并原子更新 `drongo.lock` | `0` 成功，`4` 探针失败，`6` 未授权探针；`2` 漂移与 `3` 配置错误见 `SPEC-v0.1.md` §4.4 |
+| `drongo sync [--client <name> \| --all] [--dry-run] [--recover] [--rollback] [--tx <id>] [--create-missing] [--adopt] [--force] [--detach] [--abandon]` | 默认向全部启用客户端同步 `servers:`，也可恢复中断事务或按 Journal 回滚。显式 `--adopt` 纳管时清除旧启动环境和连接字段，提交后在 `stderr` 提示被移除的字段名 | `0` 成功，`3` 参数或配置校验失败，`5` 客户端预检、外部冲突、写入失败或待恢复事务阻断 |
+| `drongo wrap <server> [--profile <name>]` | 启动 `stdio` 数据面拦截代理（未定义 Server 报 `3`；不在 $S_{\text{eff}}$ 进入零工具存根模式） | 随客户端关闭 `0` 退出；配置非法或未定义 `3` |
+| `drongo verify [--offline] [--trust-local-exec]` | 校验 L1 离线一致性与 L2/L3/L4 在线完整性 | `0` 通过，`1` 缺失锁文件，`2` 存在漂移或无法校验的层，`4` 超时，`6` 未授权探针；次序见 `SPEC-v0.1.md` §4.4 |
+| `drongo tokens [--profile <name>]` | 离线估算工具定义 Token 开销 | `0` 成功，`1` 缺失锁文件 |
+| `drongo audit [--tail N] [--denied-only]` | 结构化查看 `audit.jsonl` | `0` 成功 |
+| `drongo hub` | `v0.3` `drongod` 守护进程占位入口 | 返回未实现提示与规划说明 |
+
+## 7. 极简依赖策略
+
+- **Python 版本**：`>=3.12`，使用 `uv` 管理。
+- **运行时第三方依赖**（严格限定 3 项）：`pyyaml`、`rfc8785`、`tomlkit`。
+- **测试依赖**（严格限定 2 项）：`pytest`、`pytest-asyncio`。
+- 禁止引入 CLI 框架（如 Click/Typer）、校验框架（如 Pydantic）、异步框架或任何未在 [`SPEC-v0.1.md`](SPEC-v0.1.md) 授权的依赖。
