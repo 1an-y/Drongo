@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/drongo-logo.svg" width="112" height="112" alt="Drongo bird with a forked tail">
+  <img src="https://raw.githubusercontent.com/1an-y/Drongo/main/docs/assets/drongo-logo.svg" width="112" height="112" alt="Drongo bird with a forked tail">
 </p>
 
 # Drongo
