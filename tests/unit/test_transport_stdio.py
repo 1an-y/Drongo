@@ -19,6 +19,7 @@ from drongo.transport import StdioFrameReader, StdioFrameWriter, write_diagnosti
 
 async def test_stdio_reader_writer_handles_frames_above_64kb() -> None:
     sock_a, sock_b = socket.socketpair()
+    sock_b.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
     reader_stream, reader_side_writer = await asyncio.open_connection(sock=sock_a)
     _, writer_stream = await asyncio.open_connection(sock=sock_b)
 
@@ -28,19 +29,24 @@ async def test_stdio_reader_writer_handles_frames_above_64kb() -> None:
 
         big_blob = "X" * (256 * 1024)  # 256 KB (> 64 KB default asyncio limit)
         payload = {"jsonrpc": "2.0", "id": 7, "result": {"data": big_blob}}
-        await writer.write_message(payload)
-
-        msg = await reader.read_message()
+        # A full socket buffer blocks the writer until the reader consumes data.
+        _, msg = await asyncio.wait_for(
+            asyncio.gather(writer.write_message(payload), reader.read_message()),
+            timeout=5,
+        )
         assert msg is not None
         assert msg.id == 7
-        assert len(msg.result["data"]) == 256 * 1024
+        assert msg.result["data"] == big_blob
     finally:
         writer_stream.close()
         reader_side_writer.close()
-        await asyncio.gather(
-            writer_stream.wait_closed(),
-            reader_side_writer.wait_closed(),
-            return_exceptions=True,
+        await asyncio.wait_for(
+            asyncio.gather(
+                writer_stream.wait_closed(),
+                reader_side_writer.wait_closed(),
+                return_exceptions=True,
+            ),
+            timeout=5,
         )
 
 
