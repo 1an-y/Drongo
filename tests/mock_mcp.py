@@ -285,6 +285,14 @@ async def _run_server(raw_args: argparse.Namespace) -> int:
         for item in (args.reverse_requests or "").split(",")
         if item.strip()
     ]
+    reverse_pending = (
+        {f"srv-rev-{idx}" for idx in range(1, len(reverse_methods) + 1)}
+        if args.wait_for_reverse_responses
+        else set()
+    )
+    reverse_done = asyncio.Event()
+    if not reverse_pending:
+        reverse_done.set()
     tasks: set[asyncio.Task[None]] = set()
 
     async def send_reverse_requests_and_notifications() -> None:
@@ -350,6 +358,8 @@ async def _run_server(raw_args: argparse.Namespace) -> int:
 
         if method == "tools/list":
             nonlocal tools_list_seq
+            # Let the read loop record the reverse responses before the probe can finish.
+            await reverse_done.wait()
             cursor = params.get("cursor")
             if cursor is None:
                 page_index = 0
@@ -469,7 +479,12 @@ async def _run_server(raw_args: argparse.Namespace) -> int:
                     watcher = asyncio.create_task(watch_control_dir())
         else:
             recorder.record("response", msg)
+            if reverse_pending:
+                reverse_pending.discard(msg.get("id"))
+                if not reverse_pending:
+                    reverse_done.set()
 
+    reverse_done.set()  # Release any waiting tools/list task if the peer disconnects.
     if watcher is not None:
         watcher.cancel()
         await asyncio.gather(watcher, return_exceptions=True)
@@ -491,6 +506,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hang-ignore-sigterm", action="store_true")
     parser.add_argument("--spawn-grandchild-pid-file", default=None)
     parser.add_argument("--reverse-requests", default="")
+    parser.add_argument("--wait-for-reverse-responses", action="store_true",
+                        help="hold tools/list until the mock's reverse requests are answered")
     parser.add_argument("--delay-method", action="append", default=[])
     parser.add_argument("--record-file", default=None)
     parser.add_argument("--large-response-bytes", type=int, default=0)

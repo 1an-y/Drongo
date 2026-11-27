@@ -213,7 +213,11 @@ def test_upstream_closing_early_fails_the_probe_instead_of_waiting_for_the_timeo
     elapsed_s = time.monotonic() - start
 
     assert result.code == 4
-    assert "closed its stdout before the probe completed" in result.err
+    # Either pipe can report the exit first.
+    assert any(
+        detail in result.err
+        for detail in ("closed its stdout before the probe completed", "Connection lost", "Broken pipe")
+    ), result.err
     assert elapsed_s < 2.0
     assert len(spawn_log) == 1 and not _pid_alive(spawn_log[0].pid)
     assert not sandbox.lock_path.exists()
@@ -221,7 +225,10 @@ def test_upstream_closing_early_fails_the_probe_instead_of_waiting_for_the_timeo
 
 def test_reverse_server_requests_are_refused_during_the_probe(sandbox: DrongoSandbox) -> None:
     sandbox.write_config(sandbox.mock_server_yaml())
-    sandbox.set_behavior(reverse_requests="sampling/createMessage,elicitation/create,roots/list")
+    sandbox.set_behavior(
+        reverse_requests="sampling/createMessage,elicitation/create,roots/list",
+        wait_for_reverse_responses=True,
+    )
 
     result = sandbox.run("lock", "--trust-new")
 

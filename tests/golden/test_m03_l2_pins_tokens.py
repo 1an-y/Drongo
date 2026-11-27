@@ -141,6 +141,7 @@ def test_artifact_binary_digest_is_verified_against_the_host_executable(
     sandbox: DrongoSandbox, spawn_log
 ) -> None:
     host = host_platform_key()
+    other_host = "linux/amd64" if host == "darwin/arm64" else "darwin/arm64"
     real = sha256_file(Path(sys.executable).resolve())
 
     def write_config(digests: dict[str, str]) -> None:
@@ -156,7 +157,7 @@ def test_artifact_binary_digest_is_verified_against_the_host_executable(
     refused = sandbox.run("lock", "--trust-new")
     assert refused.code == 2 and spawn_log == []
     assert "does not match its pinned digest" in refused.err
-    write_config({"darwin/arm64": real})
+    write_config({other_host: real})
     cannot_verify = sandbox.run("lock", "--trust-new")
     assert cannot_verify.code == 3 and spawn_log == []
     assert "cannot be verified on this machine" in cannot_verify.err
@@ -166,7 +167,7 @@ def test_artifact_binary_digest_is_verified_against_the_host_executable(
     assert replaced.code == 2
     assert "L2 artifact digest: DRIFT" in replaced.out and _ALL_A in replaced.out
 
-    write_config({"darwin/arm64": real})  # nothing pinned for this host: not verified
+    write_config({other_host: real})  # nothing pinned for this host: not verified
     unverified = sandbox.run("verify", "--offline")
     assert unverified.code == 2
     assert "L2 artifact digest: UNVERIFIED" in unverified.out
