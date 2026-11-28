@@ -6,17 +6,18 @@
 
 - 总规格书：[`docs/SPEC-v0.1.md`](docs/SPEC-v0.1.md)（v0.1.1 冻结基线）
 - `v0.2` 增量规格书：[`docs/SPEC-v0.2.md`](docs/SPEC-v0.2.md)（v0.2.0 冻结基线，`M07` 起适用；它修订了哪些 `v0.1` 条文见 `SECURITY_INVARIANTS.md` §3.2）
+- `v0.3` 增量规格书：[`docs/SPEC-v0.3.md`](docs/SPEC-v0.3.md)（v0.3.0 冻结基线，`M12` 起适用；它修订了哪些 `v0.1`/`v0.2` 条文见 `SECURITY_INVARIANTS.md` §4.2）
 - 架构与模块边界：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 - 威胁模型：[`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)
 - 安全不变量：[`docs/SECURITY_INVARIANTS.md`](docs/SECURITY_INVARIANTS.md)
 - 协议兼容性与 FSM：[`docs/PROTOCOL_COMPATIBILITY.md`](docs/PROTOCOL_COMPATIBILITY.md)
 - 开发里程碑计划：[`docs/DEVELOPMENT_PLAN.md`](docs/DEVELOPMENT_PLAN.md)
-- 确定性验收标准（GT-01 ~ GT-45）：[`docs/ACCEPTANCE_TESTS.md`](docs/ACCEPTANCE_TESTS.md)
-- 核心架构决策记录：[`docs/adr/`](docs/adr/)（`ADR-001` ~ `ADR-007`）
+- 确定性验收标准（GT-01 ~ GT-60）：[`docs/ACCEPTANCE_TESTS.md`](docs/ACCEPTANCE_TESTS.md)
+- 核心架构决策记录：[`docs/adr/`](docs/adr/)（`ADR-001` ~ `ADR-009`）
 
 ## 2. 不可违背的工程红线
 
-1. **极简依赖**：Python 3.12+ 与 `uv` 管理。运行时第三方依赖严格限定为 `pyyaml`、`rfc8785`、`tomlkit`；测试依赖严格限定为 `pytest`、`pytest-asyncio`。状态持久化只用标准库 `sqlite3`。严禁提前编写 `v0.3` 冗余抽象接口（`v0.2` 的能力按 `SPEC-v0.2.md` 的里程碑落地）。
+1. **极简依赖**：Python 3.12+ 与 `uv` 管理。运行时第三方依赖自 `v0.3`（`M12` 起）严格限定为 `httpx`、`pyyaml`、`rfc8785`、`tomlkit`，其中 `httpx` **仅授权用于远程上游客户端传输**（`transport/remote_http.py`）；下游 `drongod` 服务端零新增依赖（仅标准库 `asyncio`）。测试依赖严格限定为 `pytest`、`pytest-asyncio`。状态持久化只用标准库 `sqlite3`。严禁提前编写 `v0.4` 及以后版本的冗余抽象接口（`v0.3` 的能力按 `SPEC-v0.3.md` 的里程碑落地）。
 2. **十模块边界与单向 DAG**：源码仅允许存在于 `src/drongo/` 下 `cli`、`config`、`integrity`、`policy`、`protocol`、`runtime`、`transport`、`process`、`sync`、`storage` 10 个子包中：
    - `policy` 必须是纯函数无状态引擎，严禁导入 `storage`、`runtime`、`transport`、`process` 或执行任何磁盘/网络/OS I/O。
    - `runtime` 严禁导入 `transport`、`cli`、`sync`（含传递依赖）。
@@ -34,7 +35,7 @@
 
 ## 3. 严格里程碑门禁工作流
 
-开发严格按 `M00 → M01 → M02 → M03 → M04 → M05 → M06 → M07 → M08 → M09 → M10 → M11` 单向推进（`M07` 起以 `docs/SPEC-v0.2.md` 为准）：
+开发严格按 `M00 → M01 → M02 → M03 → M04 → M05 → M06 → M07 → M08 → M09 → M10 → M11 → M12 → M13 → M14 → M15 → M16` 单向推进（`M07` 起以 `docs/SPEC-v0.2.md` 为准，`M12` 起以 `docs/SPEC-v0.3.md` 为准）：
 - 每次仅执行当前指定的一个里程碑；未获维护者明确确认，**严禁提前编写下一里程碑的代码或测试**。
 - 每个里程碑收口前必须执行以下两条命令并验证全部通过：
 

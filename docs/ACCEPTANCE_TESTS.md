@@ -3,6 +3,8 @@
 > 唯一事实来源：[`SPEC-v0.1.md`](SPEC-v0.1.md)（v0.1.1 冻结基线 §9）。所有验收项编号与 [`THREAT_MODEL.md`](THREAT_MODEL.md)、[`SECURITY_INVARIANTS.md`](SECURITY_INVARIANTS.md) 保持严格一一对应。
 >
 > `v0.2` 新增 15 项 Golden Tests（`GT-31` ~ `GT-45`，见 §2.6），唯一事实来源为 [`SPEC-v0.2.md`](SPEC-v0.2.md) §10。
+>
+> `v0.3` 新增 15 项 Golden Tests（`GT-46` ~ `GT-60`，见 §2.7），唯一事实来源为 [`SPEC-v0.3.md`](SPEC-v0.3.md) §10。
 
 ## 1. 确定性测试替身规范（`tests/mock_mcp.py`）
 
@@ -101,6 +103,28 @@
 | **GT-44** | 全流程并发与无任务泄漏 | `INV-20`, `INV-21` / `T-06`, `T-13` | 同一会话并发混合三类调用，穿插人工批准、超时、`list_changed` 与 `EOF` | 每笔调用恰一个终态；同一审批单至多派发一次；无残留任务、在途校验与孤儿进程 |
 | **GT-45** | `v0.1` 锁文件与配置无缝升级兼容 | `INV-18`, `INV-04` | 用不含 `v0.2` 字段的 `drongo.yaml`、`.drongo.yaml` 与 `drongo.lock` 运行 `verify --offline`、`tokens` 与 `wrap`；再加入 `require_approval` 重算 L1 | 均返回 `0` 且行为同 `v0.1`；既有状态目录中新建 `state.db` 不影响其他文件；`l1_launch_hash` 不变 |
 
+### 2.7 `v0.3`：常驻守护与远程上游（`GT-46` ~ `GT-60`）
+
+完整的前置条件、步骤与断言见 [`SPEC-v0.3.md`](SPEC-v0.3.md) §10；下表给出逐项对应关系与核心断言。
+
+| 编号 | 验收项 | 关联不变量 / 威胁 | 前置条件与步骤 | 核心断言 |
+| --- | --- | --- | --- | --- |
+| **GT-46** | 配置 Fail-Closed 门禁 | `INV-24`, `INV-25`, `INV-04` / `T-16`, `T-17` | 非环回 `bind_host`、非法 `bind_port` / `idle_ttl_ms`、明文 `http://` 远端（含豁免组合）、含 userinfo URL、非法 `isolation` / `discovery_mode`、`stdio` 携带远程字段、远程携带 `command` | 全部 Exit Code `3`；合法环回 https 与豁免环回 http 加载成功；省略字段得到 `per-session` / `eager` 默认值 |
+| **GT-47** | 池键防串权 | `INV-26` / `T-18` | 四种 `isolation` 推导池键；`shared` 下变更 L1、密钥值（引用不变）、Server 名；维度值缺失 | 各隔离稳定且互异；三处任一变化必拆池；缺失维度 `ValueError`；池键不含密钥明文 |
+| **GT-48** | 远程配置与锁文件 L1/L2 闭环 | `INV-24`, `INV-05` / `T-16` | 锁定远程 Server 后以乱序键序重算 L1；变更 secrets 引用 / `tls_spki_sha256` / `ca_bundle` 内容后 `verify --offline`；`v0.2` 既有配置与锁文件全量回归 | 乱序键序 L1 一致；三处变更分别报 L1/L2 漂移（Exit `2`）；`stdio` 条目与流程逐字节零回归；锁解析校验远程 `l2` 字段格式 |
+| **GT-49** | 远程传输与重定向禁令 | `INV-24` / `T-16` | 环回端点分别以 `streamable_http` / `sse` 全链路探测锁定与会话；3xx 重定向到另一端口 | 两传输全链路可用；3xx 导致失败且不发生第二次连接；无重定向开关 |
+| **GT-50** | 远程 TLS 钉扎 | `INV-24` / `T-16` | 自签证书端点：正确/错误 SPKI 钉扎、正确/无关 CA bundle | 正确钉扎与 CA 全链路通过；失配拒绝建立会话且先于任何协议字节 |
+| **GT-51** | 远程断流保守转 `UNKNOWN` | `INV-21`, `INV-24` / `T-13` | 环回端点接受 POST 后不响应 / 中途断流；清扫后同参重试 | 台账 `DISPATCHED` → 清扫转 `UNKNOWN`；同参 `-32010`；`resolve` 后恢复 |
+| **GT-52** | 远程 secrets 出口脱敏 | `INV-22`, `INV-24` / `T-14` | 远程上游回显收到的鉴权头值（明文、Base64、URL 编码） | 全部替换为 `[REDACTED:SECRET:KEY_NAME]`；审计只含变量名；锁与审计零明文 |
+| **GT-53** | UDS 边界 | `INV-25` / `T-17` | `daemon start` 后检查 socket 权限；跨 UID 连接；残留 socket 再启动 | socket `0600`；跨 UID 零字节读取即断；残留 socket 拒启不接管；退出删除 socket |
+| **GT-54** | 可选环回 HTTP 边界 | `INV-25` / `T-17` | 默认关闭验证；开启后正确/缺失/错误 token、伪造 `Host`、恶意 `Origin`；配置 `0.0.0.0` | 默认无监听；无/错 token `401`，伪造 Host/Origin `403`；token `0600` 且每次 start 轮换；`0.0.0.0` Exit `3` |
+| **GT-55** | 池隔离与会话治理隔离 | `INV-26` / `T-18` | 三种非 shared 隔离各两会话；`shared` 池注入 `list_changed` 漂移 | 按维度聚合实例数；审批与台账按会话隔离；漂移扇出全部关联会话并作废在途审批 |
+| **GT-56** | `idle_ttl_ms` 回收 | `INV-26` / `T-18` | TTL=1500ms 下空闲超时、TTL 内重接入、在途调用保活 | 空闲实例回收；TTL 内复用；绑定会话或在途调用的实例不回收 |
+| **GT-57** | 渐进式发现不降级 | `INV-27`, `INV-11` / `T-19` | `progressive` + 放行 `drongo.*`：搜索 DENY 与已放行工具、describe 已验证定义、期间触发 `list_changed` | 建会话仍全量 L3/L4 校验；DENY 不可搜索；describe 返回定义原文且哈希一致；漂移同步进入漂移态；未放行 `drongo.*` 时代理工具不可用 |
+| **GT-58** | `wrap` 双形态 | `INV-25` / `T-17` | 默认 / `--standalone` / `--require-daemon`（运行中 / 未运行） | 默认与 standalone 同 `v0.2`；require-daemon 经池供给且治理不变；未运行 Exit `3` 永不落回 |
+| **GT-59** | `sync` HTTP 端点模式 | `INV-14`, `INV-24` / `T-10` | `sync --endpoint` 后检查客户端配置；`plan --endpoint` 预览 | 条目指向 daemon 端点且不含上游 URL / headers / 密钥；所有权矩阵 / CAS / Journal 不变 |
+| **GT-60** | `v0.2` 全量升级兼容 | `INV-18`, `INV-04` | 不含 `v0.3` 字段的配置/锁/`state.db` 在 `v0.3` 全命令面运行（daemon 未启动） | 行为与 `v0.2` 逐项一致；`l1_launch_hash` 不变；`state.db` 零迁移冲突；无新监听 |
+
 ## 3. 补充规格验收门禁（非 GT 编号硬约束）
 
 除 `GT-01` ~ `GT-30` 外，以下来自 [`SPEC-v0.1.md`](SPEC-v0.1.md) 的专项要求在对应里程碑同样作为必测项：
@@ -115,3 +139,10 @@
 5. **M07 过渡期运行时行为**（§3.4）：运行时与 `tools/list` 只认 `ALLOW`；对 `REQUIRE_APPROVAL` 工具的调用返回 `-32003` 且上游零收到，`tools/list` 不列出该工具，审计 `POLICY_DENIED` 的 `reason` 如实为 `explicit_require_approval` 或 `extra_require_approval`。
 6. **M07–M11 静态边界**（§1）：`scripts/check_dependencies.py` 必须返回退出码 `0`；自 `M08` 起「`AuditSink` / `StateStore` 分离」检查同时覆盖 `sqlite_state.py`，且红线只增不减。
 7. **M11 发布门禁**（§9）：全部 `GT-01` ~ `GT-45` 在 Linux 与 macOS 的 Python 3.12 / 3.13 上全绿；`uv build` 与隔离 wheel 冒烟通过。
+
+以下来自 [`SPEC-v0.3.md`](SPEC-v0.3.md)：
+
+8. **M12 过渡期远程 Fail-Closed 兜底**（§2.6）：`wrap` / `lock` / `plan` 在线探测 / 在线 `verify` / `trust server` 遇 `transport != "stdio"` 的 Server 必须给出明确错误并拒绝（`wrap` 与 `trust server` 返回 `3`；`lock` / `verify` 将该 Server 记为失败返回 `3`），不静默、不落回 `stdio`、不发起任何网络连接；`verify --offline` / `tokens` / `sync` 对远程 Server 正常工作。`--require-daemon`（M14 前传入）与 `sync --endpoint`（M15 前传入）同样返回 `3`。
+9. **M12–M16 静态边界**（§1）：`scripts/check_dependencies.py` 必须返回退出码 `0`，运行时白名单为 `httpx` / `pyyaml` / `rfc8785` / `tomlkit` 四项；`M13` 起 `httpx` 仅 `transport` 模块可达，`drongod` 下游服务端零第三方依赖；其余红线只增不减。
+10. **M12 测试替身增量**：`M13` 起 `tests/` 需提供纯标准库的环回远程上游测试服务器（Streamable HTTP / SSE / TLS 自签端点、可配置 3xx 重定向、断流与扣住响应），仅绑定 `127.0.0.1`，服务 `GT-49` ~ `GT-52`。
+11. **M16 发布门禁**（§9）：全部 `GT-01` ~ `GT-60` 在 Linux 与 macOS 的 Python 3.12 / 3.13 上全绿；`uv build` 与隔离 wheel 冒烟通过。

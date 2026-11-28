@@ -113,6 +113,23 @@ def _parse_lock_entry(server_name: str, raw: Any) -> LockEntry:
     l2 = _require_mapping(entry["l2"], server_name=server_name, field="l2")
     if not isinstance(l2.get("guarantee"), str):
         raise _fail(server_name, "'l2.guarantee' must be a string")
+    # v0.3 remote channel evidence (SPEC-v0.3 §8): optional, so v0.1/v0.2 stdio
+    # entries parse unchanged. When present, digests must be well-formed.
+    for evidence_key in ("tls_spki_sha256", "ca_bundle_sha256"):
+        if evidence_key in l2:
+            _require_digest(
+                l2[evidence_key], server_name=server_name, field=f"l2.{evidence_key}"
+            )
+    if "server_info" in l2:
+        raw_info = _require_mapping(
+            l2["server_info"], server_name=server_name, field="l2.server_info"
+        )
+        for info_key, info_val in raw_info.items():
+            if not isinstance(info_val, str):
+                raise _fail(
+                    server_name,
+                    f"'l2.server_info.{info_key}' must be a string",
+                )
 
     raw_l3 = _require_mapping(entry["l3_tools"], server_name=server_name, field="l3_tools")
     l3_tools = {
@@ -262,6 +279,16 @@ def load_lock(path: Path) -> LockFile:
     return lock
 
 
+def _offline_l2_view(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """The config-derivable L2 subset the offline diff compares.
+
+    `server_info` is upstream-declared evidence collected by the online probe; it is
+    not derivable from drongo.yaml, so the offline comparison ignores it on both
+    sides (SPEC-v0.3 §8). stdio entries never carry the key and are unaffected.
+    """
+    return {key: value for key, value in payload.items() if key != "server_info"}
+
+
 def diff_launch(
     locked: LockEntry,
     *,
@@ -278,12 +305,14 @@ def diff_launch(
                 f"current {l1_launch_hash})",
             )
         )
-    if locked.l2 != dict(l2):
+    locked_view = _offline_l2_view(locked.l2)
+    current_view = _offline_l2_view(dict(l2))
+    if locked_view != current_view:
         drifts.append(
             LayerDrift(
                 "L2",
-                f"supply-chain guarantee changed (locked {json.dumps(locked.l2, sort_keys=True)}, "
-                f"current {json.dumps(dict(l2), sort_keys=True)})",
+                f"supply-chain guarantee changed (locked {json.dumps(locked_view, sort_keys=True)}, "
+                f"current {json.dumps(current_view, sort_keys=True)})",
             )
         )
     return drifts

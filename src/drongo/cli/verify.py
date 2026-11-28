@@ -119,6 +119,20 @@ def run_verify(
             # Never probe while the config and the lock disagree.
             continue
 
+        if status.server.is_remote:
+            # Remote upstreams have no local executable, so the offline L1/L2 check
+            # above is the whole offline story; probing lands in M13 (SPEC-v0.3 §2.6).
+            if not offline:
+                detail = (
+                    f"Server '{name}' uses remote transport "
+                    f"'{status.server.transport}'; 'drongo verify' cannot probe remote "
+                    "upstreams yet (the remote data plane lands in M13); refusing to "
+                    "continue (fail-closed)."
+                )
+                print(f"  L3 tools / L4 capabilities: PROBE FAILED - {detail}")
+                probe_failures.append((name, ConfigError(detail)))
+            continue
+
         local_status = evaluate_local_exec(status, lookup_local_exec_pin(state_dir, name))
         if local_status.state == STATE_DRIFT:
             print(

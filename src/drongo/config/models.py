@@ -9,6 +9,12 @@ from pathlib import Path
 from drongo.config.paths import expand_placeholders
 from drongo.policy import EffectivePolicy, ProfilePolicy
 
+#: Remote upstream transports (SPEC-v0.3 §2.1). stdio remains the default.
+REMOTE_TRANSPORTS: frozenset[str] = frozenset({"streamable_http", "sse"})
+
+#: Default pool-instance idle reclaim budget (SPEC-v0.3 §7.1).
+DEFAULT_DAEMON_IDLE_TTL_MS = 300000
+
 
 @dataclass(frozen=True, slots=True)
 class DefaultsConfig:
@@ -41,6 +47,17 @@ class ServerConfig:
     secrets: dict[str, str]
     integrity: IntegrityConfig
     isolation: str | None = None
+    # v0.3 remote-upstream fields (SPEC-v0.3 §2, §7.2). Only valid for
+    # transport in {"streamable_http", "sse"}; rejected for stdio at load time.
+    url: str | None = None
+    headers: dict[str, str] = field(default_factory=dict)
+    tls_spki_sha256: str | None = None
+    ca_bundle: str | None = None
+    allow_insecure_http: bool = False
+
+    @property
+    def is_remote(self) -> bool:
+        return self.transport in REMOTE_TRANSPORTS
 
     def expand_command(self, context: Mapping[str, str]) -> str:
         return expand_placeholders(
@@ -78,6 +95,7 @@ class ProfileConfig:
     allow: tuple[str, ...]
     deny: tuple[str, ...]
     require_approval: tuple[str, ...] = ()
+    discovery_mode: str = "eager"
 
     def to_policy(self) -> ProfilePolicy:
         return ProfilePolicy(
@@ -99,12 +117,30 @@ class ClientConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class DaemonHttpConfig:
+    """Optional loopback-only HTTP listener for drongod (SPEC-v0.3 §3.2, §7.1)."""
+
+    enabled: bool = False
+    bind_host: str = "127.0.0.1"
+    bind_port: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DaemonConfig:
+    """drongod daemon block; whole block omitted means everything defaulted/off."""
+
+    http: DaemonHttpConfig = field(default_factory=DaemonHttpConfig)
+    idle_ttl_ms: int = DEFAULT_DAEMON_IDLE_TTL_MS
+
+
+@dataclass(frozen=True, slots=True)
 class DrongoConfig:
     schema_version: str
     defaults: DefaultsConfig
     servers: dict[str, ServerConfig]
     profiles: dict[str, ProfileConfig]
     clients: dict[str, ClientConfig]
+    daemon: DaemonConfig = field(default_factory=DaemonConfig)
 
 
 @dataclass(frozen=True, slots=True)

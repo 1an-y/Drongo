@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import urllib.parse
 from collections.abc import Hashable, Mapping
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,11 @@ import yaml
 from drongo.config.errors import ConfigError
 from drongo.config.fs import atomic_write_text
 from drongo.config.models import (
+    DEFAULT_DAEMON_IDLE_TTL_MS,
+    REMOTE_TRANSPORTS,
     ClientConfig,
+    DaemonConfig,
+    DaemonHttpConfig,
     DefaultsConfig,
     DrongoConfig,
     IntegrityConfig,
@@ -37,6 +42,19 @@ SUPPORTED_GUARANTEES = frozenset(
 SUPPORTED_CLIENT_ADAPTERS = frozenset({"codex-toml", "claude-code", "vscode-mcp-json"})
 SUPPORTED_CLIENT_PLATFORMS = frozenset({"darwin", "linux"})
 SUPPORTED_VSCODE_ROOT_KEYS = frozenset({"servers", "mcpServers"})
+
+#: v0.3 increments (SPEC-v0.3 §2.1, §4.1, §5.1, §7).
+SUPPORTED_TRANSPORTS = frozenset({"stdio"}) | REMOTE_TRANSPORTS
+SUPPORTED_ISOLATION_MODES = frozenset(
+    {"per-session", "per-workspace", "per-profile", "shared"}
+)
+DEFAULT_ISOLATION_MODE = "per-session"
+SUPPORTED_DISCOVERY_MODES = frozenset({"eager", "progressive"})
+DEFAULT_DISCOVERY_MODE = "eager"
+#: Loopback hosts a remote insecure-http URL may target (SPEC-v0.3 §2.1).
+LOOPBACK_URL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+#: Hosts drongod's optional HTTP listener may bind (SPEC-v0.3 §7.1).
+LOOPBACK_BIND_HOSTS = frozenset({"127.0.0.1", "localhost"})
 
 #: Watchdog default for one-shot approvals (SPEC-v0.2 §3.1, §5.4).
 DEFAULT_APPROVAL_TIMEOUT_MS = 60000
@@ -262,6 +280,62 @@ def _parse_defaults(
     )
 
 
+def _parse_daemon(raw_daemon: Any) -> DaemonConfig:
+    """Parse the optional daemon block (SPEC-v0.3 §7.1); absent means all defaults."""
+    if raw_daemon is None:
+        return DaemonConfig()
+    dmap = _require_mapping(raw_daemon, field_name="daemon")
+    allowed = frozenset({"http", "idle_ttl_ms"})
+    _reject_unknown_keys(dmap, allowed, field_name="daemon")
+
+    idle_ttl_ms = DEFAULT_DAEMON_IDLE_TTL_MS
+    if "idle_ttl_ms" in dmap and dmap["idle_ttl_ms"] is not None:
+        idle_ttl_ms = _require_positive_int(
+            dmap["idle_ttl_ms"], field_name="daemon.idle_ttl_ms"
+        )
+
+    http = DaemonHttpConfig()
+    if "http" in dmap and dmap["http"] is not None:
+        hmap = _require_mapping(dmap["http"], field_name="daemon.http")
+        h_allowed = frozenset({"enabled", "bind_host", "bind_port"})
+        _reject_unknown_keys(hmap, h_allowed, field_name="daemon.http")
+
+        enabled = False
+        if "enabled" in hmap and hmap["enabled"] is not None:
+            enabled = _require_bool(hmap["enabled"], field_name="daemon.http.enabled")
+
+        bind_host = "127.0.0.1"
+        if "bind_host" in hmap and hmap["bind_host"] is not None:
+            bind_host = _require_non_empty_str(
+                hmap["bind_host"], field_name="daemon.http.bind_host"
+            )
+        # Fail closed on any non-loopback bind host the moment it is written,
+        # enabled or not (SPEC-v0.3 §7.1): a bad value must never sit dormant.
+        if bind_host not in LOOPBACK_BIND_HOSTS:
+            raise ConfigError(
+                f"Field 'daemon.http.bind_host' must be one of {sorted(LOOPBACK_BIND_HOSTS)} "
+                f"(loopback only), got {bind_host!r}."
+            )
+
+        bind_port: int | None = None
+        if "bind_port" in hmap and hmap["bind_port"] is not None:
+            bind_port = _require_positive_int(
+                hmap["bind_port"], field_name="daemon.http.bind_port"
+            )
+            if bind_port > 65535:
+                raise ConfigError(
+                    f"Field 'daemon.http.bind_port' must be 1..65535, got {bind_port}."
+                )
+        if enabled and bind_port is None:
+            raise ConfigError(
+                "Field 'daemon.http.bind_port' is required when daemon.http.enabled is true."
+            )
+
+        http = DaemonHttpConfig(enabled=enabled, bind_host=bind_host, bind_port=bind_port)
+
+    return DaemonConfig(http=http, idle_ttl_ms=idle_ttl_ms)
+
+
 def _parse_integrity(raw_integrity: Any, *, server_name: str) -> IntegrityConfig:
     field = f"servers.{server_name}.integrity"
     imap = _require_mapping(raw_integrity, field_name=field)
@@ -314,6 +388,50 @@ def _parse_integrity(raw_integrity: Any, *, server_name: str) -> IntegrityConfig
     )
 
 
+_HEADER_TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+
+_STDIO_ONLY_FIELDS = frozenset({"command", "args", "env_allowlist", "env"})
+_REMOTE_ONLY_FIELDS = frozenset({"url", "headers", "tls_spki_sha256", "ca_bundle", "allow_insecure_http"})
+
+
+def _validate_remote_url(name: str, raw_url: str, *, allow_insecure_http: bool) -> None:
+    """Enforce SPEC-v0.3 §2.1: https default, loopback-only http exemption, no userinfo."""
+    field = f"servers.{name}.url"
+    try:
+        split = urllib.parse.urlsplit(raw_url)
+        port = split.port  # raises ValueError on out-of-range ports
+    except ValueError as exc:
+        raise ConfigError(f"Field '{field}' is not a valid URL: {exc}") from exc
+
+    scheme = split.scheme.lower()
+    if scheme not in ("https", "http"):
+        raise ConfigError(
+            f"Field '{field}' must use https:// (or loopback http:// under explicit "
+            f"allow_insecure_http), got scheme {scheme!r}."
+        )
+    host = (split.hostname or "").lower()
+    if not host:
+        raise ConfigError(f"Field '{field}' must contain a non-empty host.")
+    if split.username is not None or split.password is not None:
+        raise ConfigError(
+            f"Field '{field}' must not contain userinfo credentials; put them in "
+            f"'servers.{name}.secrets' instead."
+        )
+    if scheme == "https":
+        return
+    # scheme == "http": plaintext is only tolerated for loopback test endpoints.
+    if not allow_insecure_http:
+        raise ConfigError(
+            f"Field '{field}' uses plaintext http://, which is rejected by default; "
+            f"set servers.{name}.allow_insecure_http: true to exempt a loopback test endpoint."
+        )
+    if host not in LOOPBACK_URL_HOSTS:
+        raise ConfigError(
+            f"Field '{field}' may only use plaintext http:// against a loopback host "
+            f"({sorted(LOOPBACK_URL_HOSTS)}), got {host!r}."
+        )
+
+
 def _parse_server(name: str, raw_server: Any) -> ServerConfig:
     if not name or any(ch in name for ch in (".", "*", "?")) or any(ch.isspace() for ch in name):
         raise ConfigError(
@@ -331,47 +449,81 @@ def _parse_server(name: str, raw_server: Any) -> ServerConfig:
             "secrets",
             "integrity",
             "isolation",
+            "url",
+            "headers",
+            "tls_spki_sha256",
+            "ca_bundle",
+            "allow_insecure_http",
         }
     )
-    required = frozenset({"transport", "command", "integrity"})
+    required = frozenset({"integrity"})
     _reject_unknown_keys(smap, allowed, field_name=field)
     _require_keys(smap, required, field_name=field)
 
-    transport = _require_str(smap["transport"], field_name=f"{field}.transport")
-    if transport != "stdio":
-        raise ConfigError(f"Field '{field}.transport' must be 'stdio' in v0.1.")
+    transport = smap.get("transport", "stdio")
+    transport = _require_str(transport, field_name=f"{field}.transport")
+    if transport not in SUPPORTED_TRANSPORTS:
+        raise ConfigError(
+            f"Field '{field}.transport' must be one of {sorted(SUPPORTED_TRANSPORTS)}."
+        )
+    is_remote = transport in REMOTE_TRANSPORTS
 
-    command = _require_non_empty_str(smap["command"], field_name=f"{field}.command")
-    validate_placeholders(command, field_name=f"{field}.command")
-
-    args = _require_str_list(smap.get("args", []), field_name=f"{field}.args")
-    for idx, arg in enumerate(args):
-        validate_placeholders(arg, field_name=f"{field}.args[{idx}]")
-
-    env_allowlist = _require_str_list(
-        smap.get("env_allowlist", []), field_name=f"{field}.env_allowlist"
-    )
-    for idx, var_name in enumerate(env_allowlist):
-        if not var_name or "=" in var_name or any(ch.isspace() for ch in var_name):
+    for bad_key in sorted(_STDIO_ONLY_FIELDS & set(smap)):
+        if is_remote:
             raise ConfigError(
-                f"Invalid env var name in '{field}.env_allowlist[{idx}]': {var_name!r}"
+                f"Field '{field}.{bad_key}' only applies to stdio servers and must not be "
+                f"set for remote transport '{transport}'."
+            )
+    for bad_key in sorted(_REMOTE_ONLY_FIELDS & set(smap)):
+        if not is_remote:
+            raise ConfigError(
+                f"Field '{field}.{bad_key}' only applies to remote servers and must not be "
+                f"set for stdio transport."
             )
 
+    command = ""
+    args: tuple[str, ...] = ()
+    env_allowlist: tuple[str, ...] = ()
     env_map: dict[str, str] = {}
-    if "env" in smap:
-        raw_env = _require_mapping(smap["env"], field_name=f"{field}.env")
-        for k, v in raw_env.items():
-            if not k or "=" in k or any(ch.isspace() for ch in k):
-                raise ConfigError(f"Invalid env key '{k}' in '{field}.env'.")
-            val = _require_str(v, field_name=f"{field}.env.{k}")
-            validate_placeholders(val, field_name=f"{field}.env.{k}")
-            env_map[k] = val
+    if not is_remote:
+        if "command" not in smap:
+            raise ConfigError(f"Missing required key(s) in '{field}': ['command'].")
+        command = _require_non_empty_str(smap["command"], field_name=f"{field}.command")
+        validate_placeholders(command, field_name=f"{field}.command")
+
+        args = _require_str_list(smap.get("args", []), field_name=f"{field}.args")
+        for idx, arg in enumerate(args):
+            validate_placeholders(arg, field_name=f"{field}.args[{idx}]")
+
+        env_allowlist = _require_str_list(
+            smap.get("env_allowlist", []), field_name=f"{field}.env_allowlist"
+        )
+        for idx, var_name in enumerate(env_allowlist):
+            if not var_name or "=" in var_name or any(ch.isspace() for ch in var_name):
+                raise ConfigError(
+                    f"Invalid env var name in '{field}.env_allowlist[{idx}]': {var_name!r}"
+                )
+
+        if "env" in smap:
+            raw_env = _require_mapping(smap["env"], field_name=f"{field}.env")
+            for k, v in raw_env.items():
+                if not k or "=" in k or any(ch.isspace() for ch in k):
+                    raise ConfigError(f"Invalid env key '{k}' in '{field}.env'.")
+                val = _require_str(v, field_name=f"{field}.env.{k}")
+                validate_placeholders(val, field_name=f"{field}.env.{k}")
+                env_map[k] = val
 
     secrets_map: dict[str, str] = {}
     if "secrets" in smap:
         raw_secrets = _require_mapping(smap["secrets"], field_name=f"{field}.secrets")
         for k, v in raw_secrets.items():
-            if not k or "=" in k or any(ch.isspace() for ch in k):
+            if is_remote:
+                # Remote secret keys are HTTP header names (RFC 7230 token charset).
+                if not _HEADER_TOKEN_RE.match(k):
+                    raise ConfigError(
+                        f"Invalid HTTP header name {k!r} in '{field}.secrets'."
+                    )
+            elif not k or "=" in k or any(ch.isspace() for ch in k):
                 raise ConfigError(f"Invalid secret target key '{k}' in '{field}.secrets'.")
             ref = _require_non_empty_str(v, field_name=f"{field}.secrets.{k}")
             if not _SECRET_REF_RE.match(ref):
@@ -380,11 +532,66 @@ def _parse_server(name: str, raw_server: Any) -> ServerConfig:
                 )
             secrets_map[k] = ref
 
+    url: str | None = None
+    headers_map: dict[str, str] = {}
+    tls_spki_sha256: str | None = None
+    ca_bundle: str | None = None
+    allow_insecure_http = False
+    if is_remote:
+        if "url" not in smap:
+            raise ConfigError(f"Missing required key(s) in '{field}': ['url'].")
+        url = _require_non_empty_str(smap["url"], field_name=f"{field}.url")
+        validate_placeholders(url, field_name=f"{field}.url")
+        allow_insecure_http = _require_bool(
+            smap.get("allow_insecure_http", False), field_name=f"{field}.allow_insecure_http"
+        )
+        _validate_remote_url(name, url, allow_insecure_http=allow_insecure_http)
+
+        if "headers" in smap:
+            raw_headers = _require_mapping(smap["headers"], field_name=f"{field}.headers")
+            for k, v in raw_headers.items():
+                if not _HEADER_TOKEN_RE.match(k):
+                    raise ConfigError(
+                        f"Invalid HTTP header name {k!r} in '{field}.headers'."
+                    )
+                val = _require_non_empty_str(
+                    v, field_name=f"{field}.headers.{k}"
+                )
+                validate_placeholders(val, field_name=f"{field}.headers.{k}")
+                headers_map[k] = val
+
+        if "tls_spki_sha256" in smap and smap["tls_spki_sha256"] is not None:
+            tls_spki_sha256 = _require_non_empty_str(
+                smap["tls_spki_sha256"], field_name=f"{field}.tls_spki_sha256"
+            )
+            if not _DIGEST_RE.match(tls_spki_sha256):
+                raise ConfigError(
+                    f"Field '{field}.tls_spki_sha256' must match 'sha256:<64-hex>'."
+                )
+        if "ca_bundle" in smap and smap["ca_bundle"] is not None:
+            ca_bundle = _require_non_empty_str(
+                smap["ca_bundle"], field_name=f"{field}.ca_bundle"
+            )
+            validate_placeholders(ca_bundle, field_name=f"{field}.ca_bundle")
+
+        overlap = sorted(set(headers_map) & set(secrets_map))
+        if overlap:
+            raise ConfigError(
+                f"Header name(s) {overlap} appear in both '{field}.headers' and "
+                f"'{field}.secrets'; credentials must live in secrets only."
+            )
+
     integrity = _parse_integrity(smap["integrity"], server_name=name)
 
     isolation: str | None = None
     if "isolation" in smap and smap["isolation"] is not None:
         isolation = _require_non_empty_str(smap["isolation"], field_name=f"{field}.isolation")
+        if isolation not in SUPPORTED_ISOLATION_MODES:
+            raise ConfigError(
+                f"Field '{field}.isolation' must be one of {sorted(SUPPORTED_ISOLATION_MODES)}."
+            )
+    else:
+        isolation = DEFAULT_ISOLATION_MODE
 
     return ServerConfig(
         name=name,
@@ -396,6 +603,11 @@ def _parse_server(name: str, raw_server: Any) -> ServerConfig:
         secrets=secrets_map,
         integrity=integrity,
         isolation=isolation,
+        url=url,
+        headers=headers_map,
+        tls_spki_sha256=tls_spki_sha256,
+        ca_bundle=ca_bundle,
+        allow_insecure_http=allow_insecure_http,
     )
 
 
@@ -419,7 +631,9 @@ def _parse_profile(
         raise ConfigError(f"Invalid profile name: {name!r}")
     field = f"profiles.{name}"
     pmap = _require_mapping(raw_profile, field_name=field)
-    allowed = frozenset({"description", "servers", "allow", "deny", "require_approval"})
+    allowed = frozenset(
+        {"description", "servers", "allow", "deny", "require_approval", "discovery_mode"}
+    )
     required = frozenset({"servers", "allow", "deny"})
     _reject_unknown_keys(pmap, allowed, field_name=field)
     _require_keys(pmap, required, field_name=field)
@@ -427,6 +641,17 @@ def _parse_profile(
     description = ""
     if "description" in pmap:
         description = _require_str(pmap["description"], field_name=f"{field}.description")
+
+    discovery_mode = DEFAULT_DISCOVERY_MODE
+    if "discovery_mode" in pmap and pmap["discovery_mode"] is not None:
+        discovery_mode = _require_str(
+            pmap["discovery_mode"], field_name=f"{field}.discovery_mode"
+        )
+        if discovery_mode not in SUPPORTED_DISCOVERY_MODES:
+            raise ConfigError(
+                f"Field '{field}.discovery_mode' must be one of "
+                f"{sorted(SUPPORTED_DISCOVERY_MODES)}."
+            )
 
     servers = _require_str_list(pmap["servers"], field_name=f"{field}.servers")
     for srv in servers:
@@ -452,6 +677,7 @@ def _parse_profile(
         require_approval=_require_tool_patterns(
             pmap.get("require_approval", []), field_name=f"{field}.require_approval"
         ),
+        discovery_mode=discovery_mode,
     )
 
 
@@ -515,7 +741,9 @@ def load_config(
 ) -> DrongoConfig:
     """Strictly parse and validate drongo.yaml without eagerly resolving secret values."""
     root = _load_yaml_mapping(config_path)
-    allowed_top = frozenset({"schema_version", "defaults", "servers", "profiles", "clients"})
+    allowed_top = frozenset(
+        {"schema_version", "defaults", "servers", "profiles", "clients", "daemon"}
+    )
     required_top = frozenset({"schema_version", "defaults", "servers", "profiles"})
     _reject_unknown_keys(root, allowed_top, field_name="root")
     _require_keys(root, required_top, field_name="root")
@@ -554,12 +782,15 @@ def load_config(
         for client_name, raw_client in raw_clients.items()
     }
 
+    daemon = _parse_daemon(root.get("daemon"))
+
     return DrongoConfig(
         schema_version=schema_version,
         defaults=defaults,
         servers=servers,
         profiles=profiles,
         clients=clients,
+        daemon=daemon,
     )
 
 

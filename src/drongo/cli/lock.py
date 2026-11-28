@@ -19,6 +19,7 @@ from drongo.cli.servers import (
     compute_server_status,
     evaluate_local_exec,
     print_warnings,
+    require_stdio_transport,
     worst_exit_code,
 )
 from drongo.config import (
@@ -109,6 +110,28 @@ def run_lock(
     existing = load_lock_if_present(lock_path)
     locked_servers = dict(existing.servers) if existing is not None else {}
     statuses = [compute_server_status(config.servers[name], env=env, cwd=cwd) for name in target_names]
+
+    # Transition-period guard (SPEC-v0.3 §2.6): remote upstreams cannot be probed
+    # before M13. Record them as failures here so neither the trust gate nor a
+    # subprocess is ever reached for them.
+    remote_failures: list[tuple[str, BaseException]] = []
+    probeable: list[ServerStatus] = []
+    for status in statuses:
+        if status.server.is_remote:
+            remote_failures.append(
+                (
+                    status.server.name,
+                    ConfigError(
+                        f"Server '{status.server.name}' uses remote transport "
+                        f"'{status.server.transport}'; 'drongo lock' cannot probe remote "
+                        "upstreams yet (the remote data plane lands in M13); refusing to "
+                        "continue (fail-closed)."
+                    ),
+                )
+            )
+        else:
+            probeable.append(status)
+    statuses = probeable
 
     # Trust gate for every target before a single upstream process is started (Exit 6).
     for status in statuses:
@@ -222,11 +245,13 @@ def run_lock(
             file=sys.stderr,
         )
 
+    failures = remote_failures + failures
     if failures:
         for name, exc in failures:
             print(f"drongo: error: server '{name}' was not locked: {exc}", file=sys.stderr)
         print(
-            f"drongo lock: {len(failures)} of {len(statuses)} server(s) failed",
+            f"drongo lock: {len(failures)} of {len(remote_failures) + len(statuses)} "
+            "server(s) failed",
             file=sys.stderr,
         )
         return worst_exit_code([exc for _, exc in failures], _PER_SERVER_FAILURE_ORDER)

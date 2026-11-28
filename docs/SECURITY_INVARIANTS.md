@@ -3,6 +3,8 @@
 > 唯一事实来源：[`SPEC-v0.1.md`](SPEC-v0.1.md)（v0.1.1 冻结基线）。本文定义全系统不可违背的 18 条安全与架构不变量（`INV-01` ~ `INV-18`），并与 [`THREAT_MODEL.md`](THREAT_MODEL.md)（`T-01` ~ `T-11`）及 [`ACCEPTANCE_TESTS.md`](ACCEPTANCE_TESTS.md)（`GT-01` ~ `GT-30`）建立双向可追踪映射。
 >
 > `v0.2` 在此之上新增 5 条增量不变量（`INV-19` ~ `INV-23`，见 §3），并点名修订了其中 6 条 `v0.1` 条文；`v0.2` 的唯一事实来源是 [`SPEC-v0.2.md`](SPEC-v0.2.md)。
+>
+> `v0.3` 再新增 4 条增量不变量（`INV-24` ~ `INV-27`，见 §4），并点名修订 4 条既有条文；`v0.3` 的唯一事实来源是 [`SPEC-v0.3.md`](SPEC-v0.3.md)。
 
 ## 1. 安全不变量目录（`INV-01` ~ `INV-18`）
 
@@ -112,3 +114,47 @@
 | **GT-43** | 出口响应密钥脱敏 | `INV-22` | `T-14` | `M10` | 明文、标准与 URL-safe Base64、URL 编码形式全部被替换，相似文本不被误改 |
 | **GT-44** | 全流程并发与无任务泄漏 | `INV-20`, `INV-21` | `T-06`, `T-13` | `M10` | 混合并发下每笔调用恰一个终态，会话结束后无残留任务与孤儿进程 |
 | **GT-45** | `v0.1` 锁文件与配置无缝升级 | `INV-18`, `INV-04` | — | `M11` | 不含 `v0.2` 字段的配置与锁文件在 `v0.2` 下行为不变；策略不参与启动哈希 |
+
+## 4. `v0.3` 增量不变量（`INV-24` ~ `INV-27`）
+
+> 唯一事实来源：[`SPEC-v0.3.md`](SPEC-v0.3.md)（v0.3.0，`M12` 冻结）。威胁编号 `T-16` ~ `T-19` 见 [`THREAT_MODEL.md`](THREAT_MODEL.md) §6，验收项 `GT-46` ~ `GT-60` 见 [`ACCEPTANCE_TESTS.md`](ACCEPTANCE_TESTS.md) §2.7。
+
+### 4.1 增量不变量目录
+
+| 编号 | 名称 | 规范性约束（Normative Invariant） | 实施模块 | 违约信号（错误码/退出码） | 缓解威胁 | 关联验收项 |
+| --- | --- | --- | --- | --- | --- | --- |
+| **INV-24** | 远程上游准入与 SSRF/TLS 防线 | 远程传输仅 `streamable_http` / `sse`；`url` 默认强制 `https://`，明文 `http://` 仅在 Server 级 `allow_insecure_http: true` 且主机环回（`127.0.0.1`/`localhost`/`::1`）时放行，非环回永不放行；URL 禁止 userinfo；HTTP 3xx 重定向 **MUST NOT** 跟随且无开关；远程 L1 **MUST** 覆盖 `transport`、规范化 `url`、静态 `headers`、排序后的 `secrets` 引用名、TLS 策略与协议版本白名单且零密钥明文；`stdio` 配置携带远程字段（或反之）**MUST** Exit Code `3`；远程鉴权密钥（header 注入）**MUST** 自动并入出口脱敏；远程断流 **MUST** 保守保持 `DISPATCHED` 转 `UNKNOWN` | `config`, `integrity`, `transport`, `runtime` | Exit Code `3`（配置拒绝）/ Exit `2` / `-32002`（TLS 失配与漂移）/ `-32010` | `T-16` | `GT-46`, `GT-48`, `GT-49`, `GT-50`, `GT-51`, `GT-52` |
+| **INV-25** | `drongod` 守护进程边界 | UDS 固定 `${DRONGO_STATE_DIR}/drongod.sock`（`0600`，目录 `0700`），每连接 **MUST** 经 `SO_PEERCRED`/`getpeereid` 校验同 UID，异 UID 零字节读取即断；残留 socket **MUST** 拒启不接管；可选环回 HTTP 默认关闭，开启时绑定严格限定 `127.0.0.1`/`localhost`（`0.0.0.0` 及非环回在配置加载即拒绝），token 256 位随机、`drongod.token` `0600` 且每次 `start` 轮换，无/错 Bearer `401`，伪造 `Host` / 恶意 `Origin` `403`；`wrap --require-daemon` 在守护进程不可用时 **MUST** Fail-Closed，**MUST NOT** 静默落回 standalone | `cli`, `transport`, `runtime` | Exit Code `3` / HTTP `401`/`403` | `T-17` | `GT-46`, `GT-53`, `GT-54`, `GT-58` |
+| **INV-26** | 实例池防串权与会话治理隔离 | 池键 **MUST** 由纯函数推导并强制包含 `(server_name, l1_launch_hash, secret_fingerprint_sha256, isolation, dimension)`；`secret_fingerprint_sha256` **MUST** 是解析后密钥值 `sha256` 的规范摘要（零明文），值一变即拆池；任一成分变化 **MUST** 产出不同池键（含 `isolation: shared`）；审批、`UNKNOWN` 台账与 FSM **MUST** 按会话归属，共享实例 **MUST NOT** 共享治理状态；池级漂移 **MUST** 扇出全部关联会话并作废在途审批；`idle_ttl_ms` **MUST** 只回收无绑定会话且无在途调用的实例 | `integrity`, `runtime`, `cli` | `ValueError`（编程误用）/ 池键断言 / 扇出审计 | `T-18` | `GT-47`, `GT-55`, `GT-56` |
+| **INV-27** | 渐进式发现的完整性不降级 | `progressive` 模式下会话建立 **MUST** 仍全量抓取并完整 L3/L4 校验全部工具；`drongo_search_tools` / `drongo_describe_tool` **MUST** 只暴露经 $P_{\text{eff}}$ 判定非 `DENY` 的工具（`DENY` 不可搜索）、describe **MUST** 返回已验证定义原文（不改写，保持 L3 哈希一致）；代理工具挂在 `drongo` 虚拟命名空间并受三态策略过滤，未显式放行按内置默认 `DENY`；工作区 `.drongo.yaml` **MUST NOT** 能设置 `discovery_mode` | `runtime`, `policy`, `config` | `-32003` / `-32004` / Exit Code `3` | `T-19` | `GT-57` |
+
+### 4.2 对既有不变量的修订
+
+以下条文自 `v0.3` 起按 [`SPEC-v0.3.md`](SPEC-v0.3.md) 修订，其余条文原样继续适用：
+
+| 不变量 | 修订内容 | 依据 |
+| --- | --- | --- |
+| `INV-05` | L1 增加远程分支：`transport` 为 `streamable_http` / `sse` 时，`l1_launch_hash` 覆盖 `transport`、规范化 `url`、静态 `headers`、排序后的 `secrets` 引用名、TLS 策略与协议版本白名单；`stdio` 分支原文不变；两条分支均零密钥明文 | `SPEC-v0.3.md` §2.3 |
+| `INV-17` | 强制 `0600` 的状态文件集合新增 `drongod.sock`、`drongod.token`、`drongod.pid`；远程鉴权密钥经 header 注入并纳入出口脱敏后，审计仍只记变量名 | `SPEC-v0.3.md` §3、§2.2 |
+| `INV-18` | 运行时依赖白名单修订为 `httpx` / `pyyaml` / `rfc8785` / `tomlkit`；`httpx` 仅授权 `transport` 模块的远程上游客户端（`M13` 起），`drongod` 下游零第三方依赖；其余边界只增不减 | `SPEC-v0.3.md` §1.1 |
+| `INV-22` | 出口脱敏的扫描来源扩展：`v0.3` 起包含经 header 注入给远程上游的 `secrets` 值及其编码变体（`v0.2` 仅 stdio 环境变量注入） | `SPEC-v0.3.md` §2.2 |
+
+### 4.3 `v0.3` Golden Tests 反向映射（`GT-46` ~ `GT-60`）
+
+| 验收编号 | 验收名称 | 主不变量 | 关联威胁 | 里程碑 | 核心确定性断言 |
+| --- | --- | --- | --- | --- | --- |
+| **GT-46** | 配置 Fail-Closed 门禁 | `INV-24`, `INV-25`, `INV-04` | `T-16`, `T-17` | `M12` | 非环回监听与明文 http 远端默认拒绝（Exit `3`）；默认值回落正确 |
+| **GT-47** | 池键防串权 | `INV-26` | `T-18` | `M12` | 四种隔离互异；`shared` 下 L1/密钥值/Server 名任一变化必拆池；零密钥明文 |
+| **GT-48** | 远程 L1/L2 锁闭环 | `INV-24`, `INV-05` | `T-16` | `M12` | 乱序键序 L1 一致；引用/SPKI/bundle 变更报漂移；`stdio` 零回归 |
+| **GT-49** | 远程传输与重定向禁令 | `INV-24` | `T-16` | `M13` | `streamable_http` / `sse` 全链路可用；3xx 不跟随、无开关 |
+| **GT-50** | 远程 TLS 钉扎 | `INV-24` | `T-16` | `M13` | SPKI/CA 失配拒绝建立会话，先于任何协议字节 |
+| **GT-51** | 远程断流转 `UNKNOWN` | `INV-21`, `INV-24` | `T-13` | `M13` | 断流保守 `DISPATCHED` → 清扫 `UNKNOWN` → `-32010` 阻断重试 |
+| **GT-52** | 远程 secrets 出口脱敏 | `INV-22`, `INV-24` | `T-14` | `M13` | header 密钥及其变体全部 `[REDACTED:...]`；审计零明文 |
+| **GT-53** | UDS 边界 | `INV-25` | `T-17` | `M14` | socket `0600`；跨 UID 即断；残留拒启；退出清理 |
+| **GT-54** | 可选环回 HTTP 边界 | `INV-25` | `T-17` | `M14` | 默认关闭；token/Host/Origin 三道防线；`0.0.0.0` 配置即拒 |
+| **GT-55** | 池隔离与治理隔离 | `INV-26` | `T-18` | `M14` | 按维度聚合实例；治理按会话；漂移扇出作废审批 |
+| **GT-56** | `idle_ttl_ms` 回收 | `INV-26` | `T-18` | `M14` | 只回收空闲实例；TTL 内复用；在途不回收 |
+| **GT-57** | 渐进式发现不降级 | `INV-27`, `INV-11` | `T-19` | `M15` | 全量校验前置；DENY 不可搜索；describe 原文一致 |
+| **GT-58** | `wrap` 双形态 | `INV-25` | `T-17` | `M14`/`M15` | standalone 同 `v0.2`；require-daemon 失败即拒、永不落回 |
+| **GT-59** | `sync` HTTP 端点模式 | `INV-14`, `INV-24` | `T-10` | `M15` | 条目指向 daemon 端点且零上游细节、零密钥 |
+| **GT-60** | `v0.2` 全量升级兼容 | `INV-18`, `INV-04` | — | `M16` | 不含 `v0.3` 字段时行为与 `v0.2` 逐项一致 |

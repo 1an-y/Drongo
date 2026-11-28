@@ -19,6 +19,7 @@ from drongo.config import (
     LocalExecPin,
     ServerConfig,
     build_placeholder_context,
+    expand_placeholders,
     load_config,
     lookup_local_exec_pin,
     lookup_trusted_server_hash,
@@ -37,6 +38,7 @@ from drongo.integrity import (
     compute_l1_launch_hash,
     describe_l2,
     fingerprint_local_exec,
+    sha256_file,
 )
 from drongo.integrity.errors import LocalExecError
 from drongo.process import build_clean_env
@@ -50,6 +52,21 @@ _UNPINNED_HINT = (
     "no local-exec pin recorded on this machine (no silent TOFU); run "
     "'drongo trust server {name}' or 'drongo verify --trust-local-exec'"
 )
+
+
+def require_stdio_transport(server: ServerConfig, *, operation: str) -> None:
+    """Transition-period guard (SPEC-v0.3 §2.6): refuse remote upstreams, never fall back.
+
+    The remote data plane (transport/remote_http.py) lands in M13; until then every
+    runtime path must fail closed with an explicit message instead of silently
+    ignoring the transport or degrading to stdio.
+    """
+    if server.is_remote:
+        raise ConfigError(
+            f"Server '{server.name}' uses remote transport '{server.transport}', but "
+            f"{operation} does not support remote upstreams yet (the remote data plane "
+            "lands in M13); refusing to continue (fail-closed)."
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,32 +94,58 @@ def compute_server_status(
     env: Mapping[str, str] | None,
     cwd: Path | None = None,
 ) -> ServerStatus:
-    """Compute L1, L2, and the local executable fingerprint for one server."""
+    """Compute L1, L2, and the local executable fingerprint for one server.
+
+    Remote upstreams (v0.3) have no local executable: `local` stays None with a
+    descriptive error, and the ca_bundle content digest is computed here (I/O) for
+    the L2 channel-evidence record.
+    """
     context = build_placeholder_context(cwd=cwd, env=env)
-    expanded_command = server.expand_command(context)
-    # Mirror the PATH the scrubbed child will actually use (absent PATH -> os.defpath).
-    clean_env = build_clean_env(
-        env_allowlist=server.env_allowlist,
-        env=server.expand_env(context),
-        host_env=env,
-    )
-    search_path = clean_env["PATH"] if "PATH" in clean_env else os.defpath
 
     local: LocalExecFingerprint | None
     local_error: str | None
-    try:
-        local = fingerprint_local_exec(
-            expanded_command, search_path=search_path, logical_command=server.command
-        )
-        local_error = None
-    except LocalExecError as exc:
+    if server.is_remote:
         local = None
-        local_error = str(exc)
+        local_error = (
+            f"remote transport '{server.transport}' has no local executable "
+            "(local-exec pinning does not apply)"
+        )
+    else:
+        expanded_command = server.expand_command(context)
+        # Mirror the PATH the scrubbed child will actually use (absent PATH -> os.defpath).
+        clean_env = build_clean_env(
+            env_allowlist=server.env_allowlist,
+            env=server.expand_env(context),
+            host_env=env,
+        )
+        search_path = clean_env["PATH"] if "PATH" in clean_env else os.defpath
+
+        try:
+            local = fingerprint_local_exec(
+                expanded_command, search_path=search_path, logical_command=server.command
+            )
+            local_error = None
+        except LocalExecError as exc:
+            local = None
+            local_error = str(exc)
+
+    ca_bundle_sha256: str | None = None
+    if server.is_remote and server.ca_bundle is not None:
+        expanded_bundle = expand_placeholders(
+            server.ca_bundle,
+            context,
+            field_name=f"servers.{server.name}.ca_bundle",
+        )
+        try:
+            ca_bundle_sha256 = sha256_file(Path(expanded_bundle))
+        except (OSError, LocalExecError):
+            # Missing/unreadable bundle: record no digest; the L2 diff reports drift.
+            ca_bundle_sha256 = None
 
     return ServerStatus(
         server=server,
         l1_launch_hash=compute_l1_launch_hash(server),
-        l2=assess_l2(server),
+        l2=assess_l2(server, ca_bundle_sha256=ca_bundle_sha256),
         local=local,
         local_error=local_error,
     )
@@ -142,7 +185,9 @@ def run_trust_server(*, drongo_home: Path, state_dir: Path, env: Mapping[str, st
         raise ConfigError(
             f"Unknown server '{server_name}'; defined servers: {sorted(config.servers)}."
         )
-    status = compute_server_status(config.servers[server_name], env=env)
+    server = config.servers[server_name]
+    require_stdio_transport(server, operation="drongo trust server")
+    status = compute_server_status(server, env=env)
     if status.local is None:
         raise ConfigError(
             f"Cannot record a local-exec pin for server '{server_name}': {status.local_error}"

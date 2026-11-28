@@ -182,6 +182,19 @@ def _assess_server(
     elif local_status.state == STATE_UNVERIFIED:
         plan.unverified.append(f"local executable: {local_status.detail}")
 
+    if server.is_remote:
+        # Transition-period guard (SPEC-v0.3 §2.6): nothing about a remote upstream
+        # can be probed before M13; report it as a hard failure, not a preview.
+        detail = (
+            f"Server '{name}' uses remote transport '{server.transport}'; 'drongo plan' "
+            "cannot probe remote upstreams yet (the remote data plane lands in M13); "
+            "refusing to continue (fail-closed)."
+        )
+        plan.failure = ConfigError(detail)
+        plan.lines.append(f"  L3 tools / L4 capabilities: PROBE FAILED - {detail}")
+        plan.detail.update(probe="failed", failure=detail)
+        return plan
+
     try:
         authorize_probe(
             server,

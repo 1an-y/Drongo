@@ -24,7 +24,14 @@ from drongo.integrity.heuristics import (
     scan_tool,
     scan_tools,
 )
-from drongo.integrity.l1 import L1_PAYLOAD_FIELDS, build_l1_launch_payload, compute_l1_launch_hash
+from drongo.integrity.l1 import (
+    L1_PAYLOAD_FIELDS,
+    REMOTE_L1_PAYLOAD_FIELDS,
+    build_l1_launch_payload,
+    build_remote_l1_launch_payload,
+    compute_l1_launch_hash,
+    normalize_remote_url,
+)
 from drongo.integrity.l2 import (
     GUARANTEE_ARTIFACT_PINNED,
     GUARANTEE_DEV_UNPINNED,
@@ -39,6 +46,14 @@ from drongo.integrity.l2 import (
     check_host_binary_digest,
     describe_l2,
     ensure_lockable,
+)
+from drongo.integrity.pool_key import (
+    ISOLATION_PER_PROFILE,
+    ISOLATION_PER_SESSION,
+    ISOLATION_PER_WORKSPACE,
+    ISOLATION_SHARED,
+    derive_pool_key,
+    fingerprint_secrets,
 )
 from drongo.integrity.local_exec import (
     LocalExecFingerprint,
@@ -86,6 +101,10 @@ __all__ = [
     "GUARANTEE_VERSION_PINNED",
     "HEURISTIC_WARNING_LABEL",
     "IntegrityError",
+    "ISOLATION_PER_PROFILE",
+    "ISOLATION_PER_SESSION",
+    "ISOLATION_PER_WORKSPACE",
+    "ISOLATION_SHARED",
     "L1_PAYLOAD_FIELDS",
     "L2Assessment",
     "LOCK_FILENAME",
@@ -99,6 +118,7 @@ __all__ = [
     "LockFileError",
     "LockMissingError",
     "MAX_PAGES",
+    "REMOTE_L1_PAYLOAD_FIELDS",
     "PaginationLimitError",
     "STATE_DRIFT",
     "STATE_OK",
@@ -109,6 +129,7 @@ __all__ = [
     "UntrustedProbeError",
     "UpstreamDataError",
     "assess_l2",
+    "build_remote_l1_launch_payload",
     "authorize_probe",
     "build_l1_launch_payload",
     "build_l4_capabilities",
@@ -121,13 +142,16 @@ __all__ = [
     "describe_l2",
     "diff_capabilities",
     "diff_launch",
+    "derive_pool_key",
     "ensure_lockable",
+    "fingerprint_secrets",
     "estimate_tool_def_tokens",
     "find_invisible_code_points",
     "fingerprint_local_exec",
     "host_platform_key",
     "is_invisible_code_point",
     "is_probe_authorized",
+    "normalize_remote_url",
     "jcs_round_trip",
     "jcs_sha256",
     "load_lock",

@@ -43,7 +43,7 @@ servers:
     integrity:
       guarantee: "version_pinned"
       package_manager: "uvx"
-    isolation: "per_workspace"
+    isolation: "per-workspace"
 
   github:
     transport: "stdio"
@@ -60,7 +60,7 @@ servers:
       oci_digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       binary_digests:
         "linux/amd64": "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
-    isolation: "per_identity"
+    isolation: "shared"
 
 profiles:
   default:

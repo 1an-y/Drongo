@@ -1,6 +1,6 @@
 # Drongo 架构设计说明（Architecture — M00 Freeze）
 
-> 唯一事实来源：[`SPEC-v0.1.md`](SPEC-v0.1.md)（v0.1.1 冻结基线）。本文档中的 **MUST**、**MUST NOT**、**SHOULD**、**MAY** 遵循 RFC 2119 语义。`v0.2` 的增量以 [`SPEC-v0.2.md`](SPEC-v0.2.md) 为准，本文已就地标注。
+> 唯一事实来源：[`SPEC-v0.1.md`](SPEC-v0.1.md)（v0.1.1 冻结基线）。本文档中的 **MUST**、**MUST NOT**、**SHOULD**、**MAY** 遵循 RFC 2119 语义。`v0.2` 与 `v0.3` 的增量分别以 [`SPEC-v0.2.md`](SPEC-v0.2.md) 与 [`SPEC-v0.3.md`](SPEC-v0.3.md) 为准，本文已就地标注。
 
 ## 1. 系统定位与逻辑分层
 
@@ -31,15 +31,15 @@ Drongo 是面向 AI Agent 的声明式 MCP（Model Context Protocol）控制面�
 
 | 模块 | 职责边界 | 第三方依赖限制 |
 | --- | --- | --- |
-| `cli` | CLI 命令入口、退出码映射、`wrap` 与在线探测的模块编排；`v0.2` 起 `approve list / allow / deny / watch` 与 `state list / resolve` | 仅标准库 |
-| `config` | `drongo.yaml` / `.drongo.yaml` 严格解析、4 变量白名单展开、`trusted-workspaces.json` 绑定、$P_{\text{eff}}$ 交集与 `env:` 引用解析 | 仅 `pyyaml` |
-| `integrity` | L1–L4 `drongo.lock` 计算与校验、RFC 8785 JCS 规范化、全分页工具聚合、L2 四级保障等级、探针信任门禁检查、启发式告警与 Token 估算 | 仅 `rfc8785` |
+| `cli` | CLI 命令入口、退出码映射、`wrap` 与在线探测的模块编排；`v0.2` 起 `approve list / allow / deny / watch` 与 `state list / resolve`；`v0.3` 起 `daemon start/stop/status/reload` 编排、`wrap` 双形态与过渡期远程 Fail-Closed 守卫 | 仅标准库 |
+| `config` | `drongo.yaml` / `.drongo.yaml` 严格解析、4 变量白名单展开、`trusted-workspaces.json` 绑定、$P_{\text{eff}}$ 交集与 `env:` 引用解析；`v0.3` 起 `daemon` 块、远程上游字段（`url`/`headers`/TLS）、`isolation` 四值与 `discovery_mode` 校验 | 仅 `pyyaml` |
+| `integrity` | L1–L4 `drongo.lock` 计算与校验、RFC 8785 JCS 规范化、全分页工具聚合、L2 四级保障等级、探针信任门禁检查、启发式告警与 Token 估算；`v0.3` 起远程 L1 payload、远程 L2 信道证据与池键纯函数（`pool_key.py`） | 仅 `rfc8785` |
 | `policy` | 纯函数 `PolicyEngine`（`v0.2` 起：显式 `deny` → 显式 `require_approval` → 显式 `allow` → 内置默认 `DENY`，跨用户与工作区取更严一侧）、非回溯安全 Glob（严禁任何磁盘/网络/系统 I/O） | 仅标准库 |
-| `protocol` | JSON-RPC 2.0 帧/消息模型、`SUPPORTED_PROTOCOL_VERSIONS` 白名单、双向 Method Policy Matrix、标准化拦截错误码（`-32001`..`-32009`，`v0.2` 起启用 `-32006` 并新增 `-32010`） | 仅标准库 |
-| `runtime` | `ServerRuntimeState` 有限状态机、全量双向 `RequestRegistry`、`tools/list` 双重过滤、`list_changed` 并发串行重检（`reverify_dirty`）；`v0.2` 起接入审批挂起、派发台账与出口脱敏 | 仅标准库 |
-| `transport` | `stdio` 大帧（16 MB 上限，严禁默认 64 KB 缓冲区）全双工读写与 `stderr` 隔离（`stdout` 严禁输出非 JSON-RPC 字节） | 仅标准库 |
+| `protocol` | JSON-RPC 2.0 帧/消息模型、`SUPPORTED_PROTOCOL_VERSIONS` 白名单、双向 Method Policy Matrix、标准化拦截错误码（`-32001`..`-32010`）；`v0.3` 起 Streamable HTTP 会话标识与 `drongo` 虚拟命名空间语义 | 仅标准库 |
+| `runtime` | `ServerRuntimeState` 有限状态机、全量双向 `RequestRegistry`、`tools/list` 双重过滤、`list_changed` 并发串行重检（`reverify_dirty`）；`v0.2` 起接入审批挂起、派发台账与出口脱敏；`v0.3` 起实例池状态机（`pool.py`，由 `cli` 组合，不导入 `transport`/`process`） | 仅标准库 |
+| `transport` | `stdio` 大帧（16 MB 上限，严禁默认 64 KB 缓冲区）全双工读写与 `stderr` 隔离（`stdout` 严禁输出非 JSON-RPC 字节）；`v0.3` 起远程上游客户端（`remote_http.py`）与 `drongod` 下游服务端（`downstream_http.py`） | `stdio`/下游仅标准库；`remote_http.py` 仅 `httpx`（`M13` 起） |
 | `process` | `env_allowlist` 净化、`start_new_session=True` 独立进程组（严禁 `preexec_fn`）、两级 Watchdog（`SIGTERM` → 1s → `SIGKILL`） | 仅标准库 |
-| `sync` | Codex / Claude Code / VS Code 适配器、10 场景完整所有权矩阵、CAS SHA-256 校验、补偿事务日志 `sync-journal.json` 与敏感值脱敏 | 仅 `tomlkit`、`rfc8785` |
+| `sync` | Codex / Claude Code / VS Code 适配器、10 场景完整所有权矩阵、CAS SHA-256 校验、补偿事务日志 `sync-journal.json` 与敏感值脱敏；`v0.3` 起 `--endpoint` HTTP 端点模式 | 仅 `tomlkit`、`rfc8785` |
 | `storage` | 物理分离的 `StateStore`（权威状态：`state.py` 保留契约与内存实现，`sqlite_state.py` 为 `v0.2` 的 WAL 落盘实现）与 `AuditSink`（`0600` JSONL 只追加审计流） | 仅标准库（含 `sqlite3`） |
 
 ## 4. 严格单向依赖矩阵（DAG）
@@ -86,6 +86,7 @@ runtime   sync   transport  process
 | 备份目录 | `${DRONGO_STATE_DIR}/backups/` | **MUST** 为 `0700` | 存放同步前客户端原配置备份 |
 | 状态与审计文件 | `sync-state.json`、`sync-journal.json`、`sync.lock`、`trusted-workspaces.json`、`trusted-servers.json`、`local-exec-pins.json`、`audit.jsonl`、`backups/*` | **MUST** 为 `0600` | 防止备份中的客户端明文凭证、互斥锁或本机信任表被同机其他账户读写 |
 | 权威状态数据库（`v0.2`） | `${DRONGO_STATE_DIR}/state.db` 及其 `-wal` / `-shm` | **MUST** 为 `0600`（目录 `0700`，在 `umask 0077` 下创建） | 会话、审批队列与副作用执行台账的 SQLite WAL 权威状态；损坏或不支持的 Schema 一律拒绝工作，禁止跨机提交 |
+| 守护进程状态文件（`v0.3`） | `${DRONGO_STATE_DIR}/drongod.sock`、`drongod.token`、`drongod.pid` | **MUST** 为 `0600`（目录 `0700`） | UDS 监听端点（`SO_PEERCRED` 同 UID 校验）、Bearer 鉴权 token（每次 `daemon start` 轮换）与 detach 模式的进程号；路径由 `${DRONGO_STATE_DIR}` 固定派生，不开放配置 |
 
 ## 6. CLI 契约与退出码汇总
 
@@ -105,10 +106,11 @@ runtime   sync   transport  process
 | `drongo approve list \| allow APPROVAL_ID \| deny APPROVAL_ID [--reason TEXT] \| watch` | `v0.2`：列出、决策与实时监听一次性审批（`M09`） | `0` 成功或决策已记录；`1` 审批单不存在或已不在 `PENDING`；`3` 参数、配置或非交互终端；`5` `state.db` 不可用 |
 | `drongo state list \| resolve EXEC_ID --note TEXT` | `v0.2`：清扫并列出 `UNKNOWN` 执行记录，人工核查后解除阻断（`M08`） | `0` 成功；`1` 记录不存在或不在 `UNKNOWN`；`3` 用法或配置错误；`5` `state.db` 不可用 |
 | `drongo hub` | `v0.3` `drongod` 守护进程占位入口 | 返回未实现提示与规划说明 |
+| `drongo daemon start [--detach] \| stop \| status \| reload` | `v0.3`：守护进程生命周期（UDS 权威通道 + 可选环回 HTTP；契约见 `SPEC-v0.3.md` §3.3，`M14` 实现） | `0` 成功/运行中；`1` 未运行（stop/status/reload）；`3` 配置非法或 socket/token/pid 状态异常；`5` `state.db` 不可用 |
 
 ## 7. 极简依赖策略
 
 - **Python 版本**：`>=3.12`，使用 `uv` 管理。
-- **运行时第三方依赖**（严格限定 3 项）：`pyyaml`、`rfc8785`、`tomlkit`。
+- **运行时第三方依赖**（`v0.3` 起严格限定 4 项）：`pyyaml`、`rfc8785`、`tomlkit`、`httpx`——其中 `httpx` 仅授权 `transport/remote_http.py`（远程上游客户端，`M13` 起）；`drongod` 下游服务端（UDS 与可选环回 Streamable HTTP）零新增依赖，仅标准库 `asyncio`。
 - **测试依赖**（严格限定 2 项）：`pytest`、`pytest-asyncio`。
-- 禁止引入 CLI 框架（如 Click/Typer）、校验框架（如 Pydantic）、异步框架或任何未在 [`SPEC-v0.1.md`](SPEC-v0.1.md) 授权的依赖。
+- 禁止引入 CLI 框架（如 Click/Typer）、校验框架（如 Pydantic）、异步框架或任何未在 [`SPEC-v0.1.md`](SPEC-v0.1.md) / [`SPEC-v0.3.md`](SPEC-v0.3.md) 授权的依赖。

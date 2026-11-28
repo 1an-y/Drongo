@@ -1,6 +1,6 @@
 # Drongo 协议兼容性与运行时规范（Protocol Compatibility — M00 Freeze）
 
-> 唯一事实来源：[`SPEC-v0.1.md`](SPEC-v0.1.md)（v0.1.1 冻结基线 §4.3、§5）。`v0.2` 对客户端可见的协议行为增量见 §9，唯一事实来源为 [`SPEC-v0.2.md`](SPEC-v0.2.md)。
+> 唯一事实来源：[`SPEC-v0.1.md`](SPEC-v0.1.md)（v0.1.1 冻结基线 §4.3、§5）。`v0.2` 对客户端可见的协议行为增量见 §9，唯一事实来源为 [`SPEC-v0.2.md`](SPEC-v0.2.md)；`v0.3` 增量见 §10，唯一事实来源为 [`SPEC-v0.3.md`](SPEC-v0.3.md)。
 
 ## 1. 支持的 MCP 协议版本白名单
 
@@ -149,3 +149,13 @@ can_forward = (
 
 7. **出口脱敏对响应的影响**：转发给客户端的 `tools/call` 响应中，命中密钥值的字符串被替换为 `[REDACTED:SECRET:KEY_NAME]`；响应仍是合法 JSON-RPC 2.0，`id` 类型保真不变，其余字段不受影响。脱敏只作用于 `tools/call` 响应，`tools/list`、`ping` 与通知不经过它。
 8. **过渡期（`M07` ~ `M08`）**：`REQUIRE_APPROVAL` 按 `POLICY_DENIED`（`-32003`）处理，`tools/list` 不列出该工具。
+
+## 10. `v0.3` 增量：远程上游、drongod 端点与渐进式发现
+
+完整条款见 [`SPEC-v0.3.md`](SPEC-v0.3.md) §2 ~ §6。与协议行为直接相关的部分：
+
+1. **远程上游传输**（`M13`）：`streamable_http`（首选）与 `sse`（兼容）仅改变客户端↔上游的承载，不改变 JSON-RPC 2.0 消息模型、Method Policy Matrix、Request ID 转译与 FSM。HTTP 层约束：3xx 重定向不跟随（视为上游失约）、URL 默认强制 `https`、可选 TLS 钉扎失配拒绝建立会话；断流与超时按 §9 第 1 条同构地保守转 `UNKNOWN`（`-32010`）。协议版本白名单不变；远程 L1 记录协商白名单（§2.3）。
+2. **`drongod` 下游端点**（`M14`/`M15`）：UDS 通道承载与 stdio 相同的 JSON-RPC 2.0 帧（同一线路语义、同一 Method Policy Matrix）；可选环回 Streamable HTTP 端点遵循 MCP Streamable HTTP 规范的 `MCP-Session-Id` 会话语义（服务端分配、客户端回传、未知会话 `404`），鉴权失败 `401`、`Host`/`Origin` 校验失败 `403` 先于协议层。会话级治理（FSM、审批、台账、出口脱敏）对两种下游承载完全一致。
+3. **渐进式发现的方法语义**（`M15`）：`progressive` 模式下 `tools/list` 只返回 `drongo` 虚拟命名空间的两个代理工具定义（受三态策略过滤）；`drongo_search_tools` / `drongo_describe_tool` 经 `tools/call` 调用，走与真实工具完全相同的 `FSM 就绪 → 策略 → L3 → UNKNOWN 闸门 → 审批` 管线；describe 返回已验证定义原文（不改写），未放行工具返回 `-32004`，代理工具本身未放行返回 `-32003`。`eager` 模式行为与 `v0.2` 逐字节一致。
+4. **错误码表**：无新增错误码；`-32010` 语义扩展到远程断流场景，`-32002` 扩展到远程 TLS 钉扎失配（离线为 Exit `2` 漂移）。白名单外协议版本仍返回 `-32009`。
+5. **过渡期（`M12`）**：远程运行路径（`wrap` / 在线探测 / `trust server`）与 `--require-daemon`、`sync --endpoint` 一律 Exit Code `3` 明确拒绝（`SPEC-v0.3.md` §2.6、§6），不发起网络连接、不落回 `stdio`。

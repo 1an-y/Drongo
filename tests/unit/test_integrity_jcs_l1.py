@@ -204,7 +204,7 @@ def test_every_l1_field_change_flips_the_hash(tmp_path: Path, label: str, mutati
     [
         ("env_allowlist order", {"env_allowlist": ["PATH", "LANG"]}, {"env_allowlist": ["LANG", "PATH"]}),
         ("env key order", {"env": {"A": "1", "B": "2"}}, {"env": {"B": "2", "A": "1"}}),
-        ("isolation is not part of L1", {}, {"isolation": "per_workspace"}),
+        ("isolation is not part of L1", {}, {"isolation": "per-workspace"}),
         (
             "binary_digests key order",
             {"integrity": {"guarantee": "artifact_pinned", "binary_digests": {"linux/amd64": _B, "darwin/arm64": _C}}},

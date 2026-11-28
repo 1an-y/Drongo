@@ -22,6 +22,7 @@ classifiers = [
     "Topic :: Security",
 ]
 dependencies = [
+    "httpx",
     "pyyaml",
     "rfc8785",
     "tomlkit",

@@ -101,7 +101,11 @@ def _parse_npx_pin(args: Sequence[str]) -> tuple[str, str] | None:
 
 @dataclass(frozen=True, slots=True)
 class L2Assessment:
-    """Normalized view of a server's declared supply-chain guarantee and its evidence."""
+    """Normalized view of a server's declared supply-chain guarantee and its evidence.
+
+    v0.3 (SPEC-v0.3 §2.4): remote servers additionally carry TLS channel evidence.
+    Channel pinning is recorded here but never upgrades the code-supply-chain level.
+    """
 
     guarantee: str
     package_manager: str | None = None
@@ -109,6 +113,17 @@ class L2Assessment:
     version: str | None = None
     oci_digest: str | None = None
     binary_digests: dict[str, str] = field(default_factory=dict)
+    tls_spki_sha256: str | None = None
+    ca_bundle_sha256: str | None = None
+    server_info: dict[str, str] | None = None
+
+    @property
+    def has_remote_channel_evidence(self) -> bool:
+        return (
+            self.tls_spki_sha256 is not None
+            or self.ca_bundle_sha256 is not None
+            or self.server_info is not None
+        )
 
     @property
     def substantiated(self) -> bool:
@@ -136,11 +151,27 @@ class L2Assessment:
                 payload["oci_digest"] = self.oci_digest
             if self.binary_digests:
                 payload["binary_digests"] = dict(sorted(self.binary_digests.items()))
+        # v0.3 remote channel evidence (SPEC-v0.3 §8): absent for stdio entries, so
+        # existing lock bytes stay identical.
+        if self.tls_spki_sha256 is not None:
+            payload["tls_spki_sha256"] = self.tls_spki_sha256
+        if self.ca_bundle_sha256 is not None:
+            payload["ca_bundle_sha256"] = self.ca_bundle_sha256
+        if self.server_info is not None:
+            payload["server_info"] = dict(sorted(self.server_info.items()))
         return payload
 
 
-def assess_l2(server: ServerConfig) -> L2Assessment:
-    """Derive the honest L2 level and evidence for a server from its raw config."""
+def assess_l2(
+    server: ServerConfig,
+    *,
+    ca_bundle_sha256: str | None = None,
+) -> L2Assessment:
+    """Derive the honest L2 level and evidence for a server from its raw config.
+
+    `ca_bundle_sha256` is computed by the caller (it is file content, i.e. I/O) and
+    only applies to remote servers; for stdio servers the field is rejected.
+    """
     integrity = server.integrity
     if integrity.guarantee not in SUPPORTED_GUARANTEES:
         raise ConfigError(
@@ -159,6 +190,14 @@ def assess_l2(server: ServerConfig) -> L2Assessment:
         if pin is not None:
             package, version = pin
 
+    tls_spki_sha256: str | None = None
+    bundle_sha256: str | None = None
+    if server.transport != "stdio":
+        tls_spki_sha256 = server.tls_spki_sha256
+        # A configured bundle whose digest the caller could not compute (e.g. the file
+        # is missing) records None: the missing evidence surfaces as L2 drift offline.
+        bundle_sha256 = ca_bundle_sha256
+
     return L2Assessment(
         guarantee=integrity.guarantee,
         package_manager=integrity.package_manager,
@@ -166,11 +205,28 @@ def assess_l2(server: ServerConfig) -> L2Assessment:
         version=version,
         oci_digest=integrity.oci_digest,
         binary_digests=dict(sorted(integrity.binary_digests.items())),
+        tls_spki_sha256=tls_spki_sha256,
+        ca_bundle_sha256=bundle_sha256,
+        server_info=None,
     )
 
 
 def describe_l2(assessment: L2Assessment) -> str:
     """One-line, honest strength statement for a guarantee level (used by lock/verify/trust)."""
+    text = _describe_guarantee(assessment)
+    if assessment.has_remote_channel_evidence:
+        parts: list[str] = []
+        if assessment.tls_spki_sha256 is not None:
+            parts.append(f"spki pinned ({assessment.tls_spki_sha256})")
+        if assessment.ca_bundle_sha256 is not None:
+            parts.append(f"ca_bundle pinned ({assessment.ca_bundle_sha256})")
+        if assessment.server_info is not None:
+            parts.append("server_info recorded")
+        text += " | remote channel evidence: " + ", ".join(parts)
+    return text
+
+
+def _describe_guarantee(assessment: L2Assessment) -> str:
     guarantee = assessment.guarantee
     if guarantee == GUARANTEE_DEV_UNPINNED:
         return "dev_unpinned - LOWEST: no L2 supply-chain lock; only L1/L3/L4 are verified"

@@ -21,7 +21,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from drongo.cli.servers import ServerStatus, compute_server_status, evaluate_local_exec
+from drongo.cli.servers import (
+    ServerStatus,
+    compute_server_status,
+    evaluate_local_exec,
+    require_stdio_transport,
+)
 from drongo.config import (
     EXIT_CONFIG_ERROR,
     EXIT_OK,
@@ -296,6 +301,7 @@ async def run_wrap(
             f"Server '{server_name}' is not defined in drongo.yaml; "
             f"defined servers: {sorted(config.servers)}."
         )
+    require_stdio_transport(config.servers[server_name], operation="drongo wrap")
     resolved = resolve_effective_policy(config, cwd=cwd, cli_profile=profile, env=env)
     mode, lock_entry, drift_details = decide_session(
         config=config,

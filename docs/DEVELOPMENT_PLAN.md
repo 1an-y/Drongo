@@ -3,6 +3,8 @@
 > 唯一事实来源：[`SPEC-v0.1.md`](SPEC-v0.1.md)（v0.1.1 冻结基线 §8）。严格遵循 **Spec-Driven Development** 与 **单里程碑门禁工作流**：每次仅执行当前指定里程碑，严禁跨阶段提前实现代码或预埋 `v0.2`/`v0.3` 冗余接口。
 >
 > `v0.2` 的五阶段里程碑（`M07` ~ `M11`）见 §5，唯一事实来源为 [`SPEC-v0.2.md`](SPEC-v0.2.md) §9；§3 的门禁规则对它们同样适用。
+>
+> `v0.3` 的五阶段里程碑（`M12` ~ `M16`）见 §6，唯一事实来源为 [`SPEC-v0.3.md`](SPEC-v0.3.md) §9；§3 的门禁规则对它们同样适用。
 
 ## 1. 阶段顺序设计原则
 
@@ -48,3 +50,19 @@
 | **`M09`** | **Approval Engine & Watchdog** | `runtime`（`REQUIRE_APPROVAL` 挂起、Watchdog 到期熔断、验证状态变化时作废审批）；`cli`（`approve list` / `allow` / `deny` / `watch`） | 单元测试全绿 + Golden Tests：`GT-37`, `GT-38`, `GT-39`, `GT-40` + 审批等待不阻塞 `ping` + 依赖边界校验 |
 | **`M10`** | **Crash-safe Replay Block & Egress Redaction** | `runtime`（`DISPATCHED` 发前落盘、`-32010` 盲目重试拦截）；响应转发链的出口密钥值脱敏 | 单元测试全绿 + Golden Tests：`GT-41`, `GT-42`, `GT-43`, `GT-44` + 依赖边界校验 |
 | **`M11`** | **Release Engineering** | Linux + macOS 双平台 CI 验证 SQLite WAL 与 `0600` 权限；`GT-45`；README / CHANGELOG；发布 `v0.2.0` | 全部 `GT-01` ~ `GT-45` 在双平台 Python 3.12 / 3.13 全绿；`uv build` 与隔离 wheel 冒烟通过 |
+
+## 6. `v0.3` 五阶段里程碑（`M12 → M16`）
+
+`v0.3` 的主题是**常驻守护与远程上游**。顺序遵循三条原则：
+
+1. **准入先行，能力随后**：`httpx` 依赖准入与远程 L1/L2/池键等纯函数基础在 `M12` 一次性冻结并落地；`M13` 起的远程数据面只消费已冻结的模型，不改契约。
+2. **先上游后守护**：远程客户端传输（`M13`）先于守护进程（`M14`）——池化复用的实例必须先能来自远程端点，池化才有意义；渐进式发现与下游端点（`M15`）消费守护进程底座。
+3. **过渡期显式 Fail-Closed**：未接入的远程运行路径（`wrap`/`lock`/`plan`/在线 `verify`/`trust server`）与 `--require-daemon`、`--endpoint` 自 `M12` 起一律明确拒绝，不静默、不落回、不预埋空实现。
+
+| 里程碑 | 阶段名称 | 涉及模块 / 交付物 | 必须通过的验收门槛 |
+| --- | --- | --- | --- |
+| **`M12`** | **Specification Freeze, Dependency Admission & Remote L1-L2 Foundation** | `SPEC-v0.3.md`、`ADR-008`、`ADR-009`；`httpx` 准入（`pyproject.toml` / `uv.lock` / `scripts/check_dependencies.py`）；`config`（`daemon` 块、远程 Server 字段、`isolation` 四值校验、`discovery_mode`）；`integrity`（远程 L1 payload、远程 L2 锁模型、池键纯函数 `integrity/pool_key.py`）；CLI 过渡期 Fail-Closed 守卫 | 单元测试全绿 + Golden Tests：`GT-46`, `GT-47`, `GT-48` + `policy` 零 I/O 与依赖边界校验 + `v0.2` 全部 777 项测试零回归 |
+| **`M13`** | **Remote Upstream Data Plane** | `transport/remote_http.py`（`httpx`；`streamable_http` 首选 + `sse` 兼容；3xx 重定向禁令）；远程探针与 `wrap` 接入；TLS 钉扎在线校验；远程断流保守 `UNKNOWN`；远程 secrets 并入出口脱敏 | 单元测试全绿 + Golden Tests：`GT-49`, `GT-50`, `GT-51`, `GT-52` + `httpx` 仅 `transport` 可达 + 依赖边界校验 |
+| **`M14`** | **drongod Daemon & Instance Pool** | `cli/daemon.py`（UDS `0600` + `SO_PEERCRED`；可选环回 HTTP + token 轮换 + Host/Origin 校验）；`runtime/pool.py`（四级池、池键消费、扇出作废、`idle_ttl_ms` 回收）；`wrap --standalone/--require-daemon` | 单元测试全绿 + Golden Tests：`GT-53`, `GT-54`, `GT-55`, `GT-56` + 下游服务端零第三方依赖 + 依赖边界校验 |
+| **`M15`** | **Progressive Discovery & Downstream Streamable HTTP** | `drongod` 下游 Streamable HTTP（`MCP-Session-Id`）；渐进式发现（`drongo_search_tools` / `drongo_describe_tool`；完整 L3 校验不降级）；`drongo tokens` 双口径；`sync --endpoint` | 单元测试全绿 + Golden Tests：`GT-57`, `GT-58`, `GT-59` + 依赖边界校验 |
+| **`M16`** | **Release Engineering** | 双平台 CI（含远程环回测试矩阵）；`GT-60`；README / CHANGELOG；版本号升 `0.3.0` 并发布 | 全部 `GT-01` ~ `GT-60` 在双平台 Python 3.12 / 3.13 全绿；`uv build` 与隔离 wheel 冒烟通过 |

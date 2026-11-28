@@ -67,8 +67,8 @@ ALLOWED_THIRD_PARTY_BY_MODULE: dict[str, frozenset[str]] = {
     "sync": frozenset({"tomlkit", "rfc8785"}),
 }
 
-GLOBAL_ALLOWED_THIRD_PARTY: frozenset[str] = frozenset({"yaml", "rfc8785", "tomlkit"})
-EXPECTED_RUNTIME_PACKAGES: frozenset[str] = frozenset({"pyyaml", "rfc8785", "tomlkit"})
+GLOBAL_ALLOWED_THIRD_PARTY: frozenset[str] = frozenset({"yaml", "rfc8785", "tomlkit", "httpx"})
+EXPECTED_RUNTIME_PACKAGES: frozenset[str] = frozenset({"pyyaml", "rfc8785", "tomlkit", "httpx"})
 EXPECTED_DEV_PACKAGES: frozenset[str] = frozenset({"pytest", "pytest-asyncio"})
 
 FORBIDDEN_POLICY_STDLIB_MODULES: frozenset[str] = frozenset(
