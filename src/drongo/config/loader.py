@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import urllib.parse
@@ -15,6 +16,7 @@ from drongo.config.errors import ConfigError
 from drongo.config.fs import atomic_write_text
 from drongo.config.models import (
     DEFAULT_DAEMON_IDLE_TTL_MS,
+    DEFAULT_MAX_LEASE_TTL_MS,
     REMOTE_TRANSPORTS,
     ClientConfig,
     DaemonConfig,
@@ -22,6 +24,7 @@ from drongo.config.models import (
     DefaultsConfig,
     DrongoConfig,
     IntegrityConfig,
+    ParamRule,
     ProfileConfig,
     ServerConfig,
     WorkspaceConfig,
@@ -39,7 +42,10 @@ SUPPORTED_LIST_CHANGED_MODES = frozenset({"strict", "reverify"})
 SUPPORTED_GUARANTEES = frozenset(
     {"dev_unpinned", "version_pinned", "artifact_pinned", "environment_pinned"}
 )
-SUPPORTED_CLIENT_ADAPTERS = frozenset({"codex-toml", "claude-code", "vscode-mcp-json"})
+SUPPORTED_CLIENT_ADAPTERS = frozenset({
+    "codex-toml", "claude-code", "vscode-mcp-json",
+    "opencode", "antigravity", "zcode", "qoder", "pi", "hermes",
+})
 SUPPORTED_CLIENT_PLATFORMS = frozenset({"darwin", "linux"})
 SUPPORTED_VSCODE_ROOT_KEYS = frozenset({"servers", "mcpServers"})
 
@@ -228,7 +234,7 @@ def _parse_defaults(
             "audit_log",
         }
     )
-    allowed = required | {"approval_timeout_ms"}
+    allowed = required | {"approval_timeout_ms", "max_lease_ttl_ms"}
     _reject_unknown_keys(defaults_map, allowed, field_name="defaults")
     _require_keys(defaults_map, required, field_name="defaults")
 
@@ -277,6 +283,10 @@ def _parse_defaults(
         approval_timeout_ms=approval_timeout_ms,
         audit_log_raw=audit_log_raw,
         audit_log=Path(audit_log_expanded),
+        max_lease_ttl_ms=_require_positive_int(
+            defaults_map.get("max_lease_ttl_ms", DEFAULT_MAX_LEASE_TTL_MS),
+            field_name="defaults.max_lease_ttl_ms",
+        ),
     )
 
 
@@ -621,6 +631,71 @@ def _require_tool_patterns(value: Any, *, field_name: str) -> tuple[str, ...]:
     return patterns
 
 
+def _parse_param_rules(raw: Any, *, field: str) -> tuple[ParamRule, ...]:
+    if not isinstance(raw, list):
+        raise ConfigError(f"Field '{field}' must be a list.")
+    rules: dict[str, ParamRule] = {}
+    fields = frozenset({"name", "tool", "argument", "operator", "value", "on_failure"})
+    for index, entry in enumerate(raw):
+        location = f"{field}[{index}]"
+        rule = _require_mapping(entry, field_name=location)
+        _reject_unknown_keys(rule, fields, field_name=location)
+        _require_keys(rule, fields, field_name=location)
+        name = _require_non_empty_str(rule["name"], field_name=f"{location}.name")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) or name in rules:
+            raise ConfigError(f"Field '{location}.name' must be a unique rule identifier.")
+        tool = _require_tool_patterns([rule["tool"]], field_name=f"{location}.tool")[0]
+        argument = _require_non_empty_str(rule["argument"], field_name=f"{location}.argument")
+        argument_path = tuple(argument.split("."))
+        if any(not re.fullmatch(r"[A-Za-z0-9_-]+", key) for key in argument_path):
+            raise ConfigError(f"Field '{location}.argument' must be a dotted object path.")
+        failure = _require_str(rule["on_failure"], field_name=f"{location}.on_failure")
+        if failure not in {"deny", "require_approval"}:
+            raise ConfigError(f"Field '{location}.on_failure' must tighten access.")
+        operator = _require_str(rule["operator"], field_name=f"{location}.operator")
+        value = _parse_param_operand(operator, rule["value"], field=location)
+        rules[name] = ParamRule(name, tool, argument_path, operator, value, failure)
+    return tuple(rules.values())
+
+
+def _is_rule_scalar(value: Any) -> bool:
+    return value is None or type(value) in {str, bool, int} or (
+        type(value) is float and math.isfinite(value)
+    )
+
+
+def _parse_param_operand(operator: str, value: Any, *, field: str) -> Any:
+    match operator:
+        case "path_under":
+            if (
+                isinstance(value, str)
+                and (value.startswith("/") or value == "${WORKSPACE}" or value.startswith("${WORKSPACE}/"))
+                and ".." not in value.split("/")
+                and not any(char in value for char in ("\x00", "\\"))
+                and "${" not in value.removeprefix("${WORKSPACE}")
+            ):
+                return value
+        case "host_in" | "host_not_in":
+            if isinstance(value, list) and value and all(
+                isinstance(host, str) and re.fullmatch(r"[A-Za-z0-9.:-]+", host)
+                for host in value
+            ):
+                return tuple(value)
+        case "equals":
+            if _is_rule_scalar(value):
+                return value
+        case "in" | "not_in":
+            if isinstance(value, list) and value and all(map(_is_rule_scalar, value)):
+                return tuple(value)
+        case "glob":
+            if isinstance(value, str) and value and "\x00" not in value:
+                return value
+        case "max_length":
+            if type(value) is int and value >= 0:
+                return value
+    raise ConfigError(f"Field '{field}' has an invalid operator or operand.")
+
+
 def _parse_profile(
     name: str,
     raw_profile: Any,
@@ -632,7 +707,7 @@ def _parse_profile(
     field = f"profiles.{name}"
     pmap = _require_mapping(raw_profile, field_name=field)
     allowed = frozenset(
-        {"description", "servers", "allow", "deny", "require_approval", "discovery_mode"}
+        {"description", "servers", "allow", "deny", "require_approval", "discovery_mode", "param_rules"}
     )
     required = frozenset({"servers", "allow", "deny"})
     _reject_unknown_keys(pmap, allowed, field_name=field)
@@ -678,6 +753,7 @@ def _parse_profile(
             pmap.get("require_approval", []), field_name=f"{field}.require_approval"
         ),
         discovery_mode=discovery_mode,
+        param_rules=_parse_param_rules(pmap.get("param_rules", []), field=f"{field}.param_rules"),
     )
 
 
@@ -845,7 +921,9 @@ def load_workspace_config(path: Path) -> WorkspaceConfig:
             f"Workspace config '{path}' must not contain 'allow' field."
         )
 
-    allowed = frozenset({"schema_version", "profile", "extra_deny", "extra_require_approval"})
+    allowed = frozenset({
+        "schema_version", "profile", "extra_deny", "extra_require_approval", "extra_param_rules",
+    })
     _reject_unknown_keys(root, allowed, field_name=str(path))
     _require_keys(root, frozenset({"schema_version"}), field_name=str(path))
 
@@ -866,5 +944,8 @@ def load_workspace_config(path: Path) -> WorkspaceConfig:
         extra_deny=_require_tool_patterns(root.get("extra_deny", []), field_name="extra_deny"),
         extra_require_approval=_require_tool_patterns(
             root.get("extra_require_approval", []), field_name="extra_require_approval"
+        ),
+        extra_param_rules=_parse_param_rules(
+            root.get("extra_param_rules", []), field="extra_param_rules"
         ),
     )

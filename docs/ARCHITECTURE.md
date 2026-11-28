@@ -114,3 +114,10 @@ runtime   sync   transport  process
 - **运行时第三方依赖**（`v0.3` 起严格限定 4 项）：`pyyaml`、`rfc8785`、`tomlkit`、`httpx`——其中 `httpx` 仅授权 `transport/remote_http.py`（远程上游客户端，`M13` 起）；`drongod` 下游服务端（UDS 与可选环回 Streamable HTTP）零新增依赖，仅标准库 `asyncio`。
 - **测试依赖**（严格限定 2 项）：`pytest`、`pytest-asyncio`。
 - 禁止引入 CLI 框架（如 Click/Typer）、校验框架（如 Pydantic）、异步框架或任何未在 [`SPEC-v0.1.md`](SPEC-v0.1.md) / [`SPEC-v0.3.md`](SPEC-v0.3.md) 授权的依赖。
+
+
+## v0.4 增量
+
+配置负责规则解码，policy 负责纯函数收紧，runtime 串接既有治理，storage 管理租约事务，sync 适配已核实客户端结构。
+
+契约见 [v0.4 增量规格](SPEC-v0.4.md)。

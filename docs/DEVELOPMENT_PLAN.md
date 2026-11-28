@@ -66,3 +66,10 @@
 | **`M14`** | **drongod Daemon & Instance Pool** | `cli/daemon.py`（UDS `0600` + `SO_PEERCRED`；可选环回 HTTP + token 轮换 + Host/Origin 校验）；`runtime/pool.py`（四级池、池键消费、扇出作废、`idle_ttl_ms` 回收）；`wrap --standalone/--require-daemon` | 单元测试全绿 + Golden Tests：`GT-53`, `GT-54`, `GT-55`, `GT-56` + 下游服务端零第三方依赖 + 依赖边界校验 |
 | **`M15`** | **Progressive Discovery & Downstream Streamable HTTP** | `drongod` 下游 Streamable HTTP（`MCP-Session-Id`）；渐进式发现（`drongo_search_tools` / `drongo_describe_tool`；完整 L3 校验不降级）；`drongo tokens` 双口径；`sync --endpoint` | 单元测试全绿 + Golden Tests：`GT-57`, `GT-58`, `GT-59` + 依赖边界校验 |
 | **`M16`** | **Release Engineering** | 双平台 CI（含远程环回测试矩阵）；`GT-60`；README / CHANGELOG；版本号升 `0.3.0` 并发布 | 全部 `GT-01` ~ `GT-60` 在双平台 Python 3.12 / 3.13 全绿；`uv build` 与隔离 wheel 冒烟通过 |
+
+
+## v0.4 增量
+
+M17 冻结规格和配置，M18 接入参数策略，M19 实现审批租约，M20 适配六端，M21 完成本地发布。每阶段依目标约定执行依赖检查、全量测试和 Git 检查。M20 启动前须证实六端本机 schema。
+
+契约见 [v0.4 增量规格](SPEC-v0.4.md)。

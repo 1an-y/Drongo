@@ -46,3 +46,8 @@ uv run python scripts/check_dependencies.py
 ```bash
 uv run pytest
 ```
+
+
+## v0.4 增量
+
+M17 起按 [v0.4 增量规格](docs/SPEC-v0.4.md) 与 GT-61–GT-75 工作。参数策略仅做词法判断，租约不绕过拒绝或 UNKNOWN。M17–M20 按里程碑通过两次全量测试后本地提交，本轮发布收口只做本地验证。
