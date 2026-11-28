@@ -23,10 +23,13 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 from drongo.sync.adapters.base import (
+    NATIVE_CONNECTION_FIELDS,
     PROXY_COMMAND,
     UPSTREAM_FIELDS,
     ClientAdapter,
+    looks_managed,
     proxy_args,
+    validate_native_import,
 )
 from drongo.sync.errors import SyncValidationError
 from drongo.sync.jsonc import OBJECT, JsoncError, Node, parse, to_plain
@@ -55,9 +58,11 @@ class JsonClientAdapter(ClientAdapter):
     allow_trailing_comma: ClassVar[bool]
     #: VS Code treats an empty `mcp.json` as `{}`; strict JSON would call it invalid.
     empty_file_is_empty_object: ClassVar[bool] = False
+    managed_keys: ClassVar[frozenset[str]] = UPSTREAM_FIELDS
 
     def __init__(self, root_key: str | None = None) -> None:
         self.root_key = root_key or self.default_root_key
+        self.section_path = (self.root_key,)
 
     def _rules(self) -> dict[str, bool]:
         return {
@@ -91,10 +96,16 @@ class JsonClientAdapter(ClientAdapter):
 
     def serialize(self, document: JsonDocument) -> bytes:
         if document.new_entries:
-            # A brand-new section: its entries go in sorted order, like single insertions.
-            document.editor.set(
-                document.root, self.root_key, dict(sorted(document.new_entries.items()))
-            )
+            node = document.root
+            section: dict[str, Any] = dict(sorted(document.new_entries.items()))
+            for index, key in enumerate(self.section_path):
+                member = node.get(key)
+                if member is None:
+                    for child in reversed(self.section_path[index + 1:]):
+                        section = {child: section}
+                    document.editor.set(node, key, section)
+                    break
+                node = member.value
         try:
             out = document.editor.result()
         except JsoncError as exc:
@@ -112,8 +123,14 @@ class JsonClientAdapter(ClientAdapter):
             raise SyncValidationError("The patched file must still hold a JSON object.")
         before = to_plain(document.root)
         after = to_plain(new_root)
-        before.pop(self.root_key, None)
-        after.pop(self.root_key, None)
+        for tree in (before, after):
+            parent = tree
+            for key in self.section_path[:-1]:
+                parent = parent.get(key, {})
+            parent.pop(self.section_path[-1], None)
+            # A newly created intermediate object contains only the MCP section.
+            if len(self.section_path) == 2 and not parent and document.root.get(self.root_key) is None:
+                tree.pop(self.root_key, None)
         if before != after:
             raise SyncValidationError(
                 "The patch would have changed parts of the file that Drongo does not manage."
@@ -123,12 +140,14 @@ class JsonClientAdapter(ClientAdapter):
 
     def _section(self, root: Node) -> Node | None:
         """The object that holds the entries, or None when the file has none yet."""
-        member = root.get(self.root_key)
-        if member is None:
-            return None
-        if member.value.kind != OBJECT:
-            raise SyncValidationError(f"'{self.root_key}' must be a JSON object.")
-        return member.value
+        for key in self.section_path:
+            member = root.get(key)
+            if member is None:
+                return None
+            if member.value.kind != OBJECT:
+                raise SyncValidationError(f"'{key}' must be a JSON object.")
+            root = member.value
+        return root
 
     def get_entry(self, document: JsonDocument, server: str) -> Any | None:
         section = self._section(document.root)
@@ -152,7 +171,7 @@ class JsonClientAdapter(ClientAdapter):
             return
         member = section.get(server)
         if not replace and member is not None and member.value.kind == OBJECT:
-            managed_keys = UPSTREAM_FIELDS
+            managed_keys = self.managed_keys
             if "url" in declared:
                 managed_keys = managed_keys | {"command", "args", "env_vars"}
             for key in sorted((managed_keys & set(to_plain(member.value))) - declared.keys()):
@@ -200,3 +219,80 @@ class VscodeMcpJsonAdapter(JsonClientAdapter):
     empty_file_is_empty_object = True
     #: A new `mcp.json` is only ever created inside an existing `User/` directory.
     create_needs_parent = True
+
+
+# The MCP container, and the client-specific discriminator for each transport.
+MCP_JSON_LAYOUTS = {
+    "opencode": (("mcp",), "local", "remote"),
+    "antigravity": (("mcpServers",), None, None),
+    "zcode": (("mcp", "servers"), "stdio", "http"),
+    "qoder": (("mcpServers",), "stdio", "http"),
+}
+
+
+class NativeJsonAdapter(JsonClientAdapter):
+    allow_comments = False
+    allow_trailing_comma = False
+    managed_keys = NATIVE_CONNECTION_FIELDS
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        path, self.stdio_type, self.http_type = MCP_JSON_LAYOUTS[name]
+        super().__init__(root_key=path[0])
+        self.section_path = path
+        if name == "opencode":
+            self.allow_comments = True
+            self.allow_trailing_comma = True
+
+    def declared_entry(
+        self, server: str, env_vars: Sequence[str] = (), *, url: str | None = None,
+    ) -> dict[str, Any]:
+        if url is not None:
+            entry: dict[str, Any] = {"url": url}
+            kind = self.http_type
+        elif self.name == "opencode":
+            entry = {"command": [PROXY_COMMAND, *proxy_args(server)]}
+            kind = self.stdio_type
+        else:
+            entry = {"command": PROXY_COMMAND, "args": proxy_args(server)}
+            kind = self.stdio_type
+        return {"type": kind, **entry} if kind is not None else entry
+
+    def entry_matches(self, entry: Any, declared: dict[str, Any] | None) -> bool:
+        return isinstance(entry, dict) and {
+            key: value for key, value in entry.items() if key in self.managed_keys
+        } == declared
+
+    def is_proxy(self, entry: Any) -> bool:
+        if self.name == "opencode" and isinstance(entry, dict):
+            command = entry.get("command")
+            return isinstance(command, list) and command[:2] == [PROXY_COMMAND, "wrap"]
+        return looks_managed(entry)
+
+    def import_entry(self, entry: Any) -> Any:
+        if not isinstance(entry, dict):
+            return entry
+        entry = dict(entry)
+        if self.name == "opencode":
+            command = entry.get("command")
+            if isinstance(command, list) and command:
+                entry["command"], *entry["args"] = command
+            if entry.get("type") == "remote":
+                entry["type"] = "http"
+            if "environment" in entry:
+                entry["env"] = entry.pop("environment")
+        elif self.name == "antigravity":
+            if "url" not in entry and "serverUrl" in entry:
+                entry["url"] = entry["serverUrl"]
+            if entry.get("type") == "sse":
+                raise SyncValidationError("Antigravity does not support legacy MCP SSE entries.")
+        elif self.name == "qoder":
+            if "qoder_url" in entry:
+                raise SyncValidationError("Qoder managed gateway entries cannot be imported.")
+            if "url" not in entry and "httpUrl" in entry:
+                entry["url"] = entry["httpUrl"]
+            if "env" not in entry and "environment" in entry:
+                entry["env"] = entry["environment"]
+            if entry.get("type") in ("streamableHttp", "streamable-http"):
+                entry["type"] = "http"
+        return validate_native_import(entry)

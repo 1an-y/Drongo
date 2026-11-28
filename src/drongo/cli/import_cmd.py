@@ -29,7 +29,7 @@ from drongo.config import (
 )
 from drongo.integrity import assess_l2
 from drongo.storage import register_secrets_in
-from drongo.sync.adapters import looks_managed, make_adapter
+from drongo.sync.adapters import make_adapter
 from drongo.sync.engine import SyncEngine
 from drongo.sync.errors import SyncValidationError
 
@@ -79,12 +79,12 @@ def run_import(
         raise ConfigError(
             f"Unknown client '{client_name}'; defined clients: {sorted(config.clients)}."
         )
+    adapter = make_adapter(client)
     engine = SyncEngine(config=config, state_dir=state_dir, env=env, cwd=cwd)
     path = engine.client_path(client)
     if not path.is_file():
         raise ConfigError(f"Client file not found: {path}")
 
-    adapter = make_adapter(client)
     try:
         entries = adapter.entries(adapter.parse(path.read_bytes()))
     except SyncValidationError as exc:
@@ -92,7 +92,7 @@ def run_import(
     # First of all: whatever the file holds is masked from here on, wherever it shows up.
     register_secrets_in(entries, all_env=True)
 
-    managed = sorted(name for name, entry in entries.items() if looks_managed(entry))
+    managed = sorted(name for name, entry in entries.items() if adapter.is_proxy(entry))
     if managed:
         print(
             f"drongo import: note: {managed} already launch 'drongo wrap'; "
@@ -100,7 +100,7 @@ def run_import(
             file=sys.stderr,
         )
     drafts, notes = draft_servers(
-        {name: entry for name, entry in entries.items() if name not in managed}
+        {name: adapter.import_entry(entry) for name, entry in entries.items() if name not in managed}
     )
     for note in notes:
         print(f"drongo import: note: {note}", file=sys.stderr)

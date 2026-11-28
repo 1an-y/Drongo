@@ -72,6 +72,7 @@ class Facts:
     entry: Any | None
     state_hash: str | None
     current_hash: str | None
+    is_proxy: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,7 +94,8 @@ def decide(facts: Facts) -> Decision:
     if facts.in_config and not facts.in_state:
         if missing:
             return Decision(ActionKind.ADD, "not in the file and not yet managed")
-        if looks_managed(facts.entry):
+        is_proxy = looks_managed(facts.entry) if facts.is_proxy is None else facts.is_proxy
+        if is_proxy:
             return Decision(
                 ActionKind.ADOPT_UPDATE,
                 "already launches `drongo wrap` but is not in sync-state.json "

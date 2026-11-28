@@ -325,11 +325,12 @@ class SyncEngine:
                     entry=entry,
                     state_hash=None if record is None else record.hash,
                     current_hash=jcs_sha256(entry) if name in entries else None,
+                    is_proxy=adapter.is_proxy(entry),
                 ),
                 flags,
             )
             kind, reason = decision.kind, decision.reason
-            if kind is ActionKind.UPDATE and entry == declared_forms.get(name):
+            if kind is ActionKind.UPDATE and adapter.entry_matches(entry, declared_forms.get(name)):
                 # Already exactly what Drongo writes; another entry may still change the file.
                 kind, reason = ActionKind.NOOP, "already up to date"
             plan.actions.append(

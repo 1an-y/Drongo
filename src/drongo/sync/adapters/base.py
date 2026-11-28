@@ -20,6 +20,10 @@ PROXY_COMMAND = "drongo"
 UPSTREAM_FIELDS = frozenset({
     "cwd", "env", "headers", "url", "http_headers", "env_http_headers", "bearer_token_env_var",
 })
+NATIVE_CONNECTION_FIELDS = UPSTREAM_FIELDS | {
+    "command", "args", "type", "env_vars", "environment", "serverUrl", "httpUrl",
+    "qoder_url", "oauth", "authType", "legacySseFallback", "transport",
+}
 PROXY_SUBCOMMAND = "wrap"
 
 #: Host variables the proxy process itself needs, by name only. They let it find its
@@ -77,6 +81,23 @@ def proxy_env_vars(server: ServerConfig) -> list[str]:
     return sorted(set(server.env_allowlist) | secret_names | set(PROXY_ENV_VARS))
 
 
+def validate_native_import(entry: dict[str, Any]) -> dict[str, Any]:
+    """Refuse credentials embedded in URLs or client-specific OAuth objects."""
+    url = entry.get("url")
+    if isinstance(url, str):
+        try:
+            parts = urlsplit(url.strip())
+        except ValueError:
+            raise SyncValidationError("Client MCP URL is invalid.") from None
+        if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
+            raise SyncValidationError(
+                "Client MCP URL contains userinfo, query or fragment; move credentials to headers."
+            )
+    if entry.get("oauth") not in (None, False) or entry.get("authType") == "oauth":
+        raise SyncValidationError("Client MCP OAuth configuration cannot be imported; use headers.")
+    return entry
+
+
 class ClientAdapter(ABC):
     """Reads and edits the MCP section of one client's configuration file."""
 
@@ -84,6 +105,16 @@ class ClientAdapter(ABC):
     name: ClassVar[str]
     #: True when a new file may only be created inside an already existing directory.
     create_needs_parent: ClassVar[bool] = False
+
+    def import_entry(self, entry: Any) -> Any:
+        """Normalize the client-specific transport fields for import only."""
+        return entry
+
+    def entry_matches(self, entry: Any, declared: dict[str, Any] | None) -> bool:
+        return entry == declared
+
+    def is_proxy(self, entry: Any) -> bool:
+        return looks_managed(entry)
 
     # -- document level ---------------------------------------------------------
 
@@ -138,6 +169,17 @@ def make_adapter(client: ClientConfig) -> ClientAdapter:
         VscodeMcpJsonAdapter,
     )
 
+    from drongo.sync.adapters.hermes_yaml import HermesYamlAdapter
+    from drongo.sync.adapters.json_clients import MCP_JSON_LAYOUTS, NativeJsonAdapter
+
+    if client.adapter == "pi":
+        raise SyncValidationError(
+            "Pi MCP is disabled: no installed extension schema has been verified."
+        )
+    if client.adapter == HermesYamlAdapter.name:
+        return HermesYamlAdapter()
+    if client.adapter in MCP_JSON_LAYOUTS:
+        return NativeJsonAdapter(client.adapter)
     if client.adapter == CodexTomlAdapter.name:
         return CodexTomlAdapter()
     if client.adapter == ClaudeCodeAdapter.name:

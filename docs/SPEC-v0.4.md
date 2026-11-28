@@ -34,21 +34,23 @@
 
 ## 3. 客户端
 
-配置接受 `opencode`、`antigravity`、`zcode`、`qoder`、`pi`、`hermes` 作为适配器标识，保留原有三种适配器和自定义客户端名。平台路径仍必须显式提供。M17 仅校验配置。M20 基于本机已证实的用户配置 schema 实现。证据缺失时按里程碑门禁停止。插件清单和企业托管配置不能用来推断普通用户配置的写入契约。
+配置接受 `opencode`、`antigravity`、`zcode`、`qoder`、`pi`、`hermes` 作为适配器标识，保留原有三种适配器和自定义客户端名。平台路径仍必须显式提供。M17 仅校验配置。M20 基于本机已证实的用户配置 schema 实现。以下五端启用实现。Pi 按下述规则关闭。插件清单和企业托管配置不能用来推断普通用户配置的写入契约。
 
 | 客户端 | 本机路径与格式 | MCP 容器 / 已核实证据 |
 |---|---|---|
-| OpenCode | `~/.config/opencode/opencode.json`，JSON | `mcp`，已见 `type`、`url`、`headers`、`enabled`，本机 CLI 提供 MCP 配置命令 |
+| OpenCode | `~/.config/opencode/opencode.json`，JSON | `mcp`，本地 `type: local`、`command` 数组和 `environment`，远程 `type: remote`、`url` 和 `headers` |
 | Antigravity | `~/.gemini/antigravity/mcp_config.json`，JSON | `mcpServers`，内置文档确认 stdio `command/args/env`、Streamable HTTP `url`（兼容 `serverUrl`） |
-| ZCode | `~/.zcode/cli/config.json`，JSON | 观察到 `mcp` 与 `command/args` 字段。用户级 HTTP 写法需另行用本机实现证实 |
-| Qoder | `~/.qoder-cn/settings.json`，JSON | 观察到 `mcpServers`。内置插件示例展示 stdio 字段，用户级端点结构需另行核实 |
-| Pi | `~/.pi/agent/mcp-adapter.json`，JSON | 观察到 `mcpServers`。需核实活动扩展加载位置及两种传输支持 |
+| ZCode | `~/.zcode/cli/config.json`，JSON | `mcp.servers`，本机实现确认 `type: stdio` + `command/args/env` 及 `type: http` + `url/headers`，导入也接受 `sse` |
+| Qoder | `~/.qoder-cn/settings.json`，JSON | `mcpServers`，本机用户配置解析器确认 `type: stdio` + `command/args/env` 及 `type: http` + `url/headers`。导入支持其 HTTP 别名 |
+| Pi | `~/.pi/agent/mcp-adapter.json`，JSON | 只确认空的 `mcpServers`。Pi 0.87.1 无已安装 MCP 扩展或该文件的读取契约 |
 | Hermes | `~/.hermes/config.yaml`，YAML | `mcp_servers`，本机 CLI 帮助确认 stdio `command/args/env`、HTTP/SSE `url` |
 
-M20 复用无损编辑、所有权、SHA-256 CAS 与事务补偿。批量写失败时回滚已写客户端。端点模式只写传输与环回地址。import 将凭据换成 `env:` 引用。任何不兼容输入按失败退出，避免破坏客户文件。
+Pi 可在配置中声明并保持 `enabled: false`，批量同步跳过禁用客户端。显式选择 Pi、启用 Pi 参与批量同步或导入 Pi 时拒绝操作，保留原文件。M20 不提供字段猜测或强制开启选项。
+
+M20 复用无损编辑、所有权、SHA-256 CAS 与事务补偿。批量写失败时回滚已写客户端。端点模式只写传输与环回地址。import 将环境变量和头部的凭据换成 `env:` 引用。新适配器拒绝内嵌认证、查询或片段的 URL 以及无法映射的 OAuth 配置。Hermes 仅替换 MCP 范围，含 YAML 锚点或别名的文件拒绝编辑。任何不兼容输入按失败退出，避免破坏客户文件。
 
 ## 4. 里程碑与局限
 
-M17 冻结规格与配置（GT-61–63），M18 接入纯函数参数策略（GT-64–66），M19 租约审批（GT-67–69），M20 六端适配（GT-70–73），M21 兼容与并发验收（GT-74–75）及本地构建。
+M17 冻结规格与配置（GT-61–63），M18 接入纯函数参数策略（GT-64–66），M19 租约审批（GT-67–69），M20 五端适配与 Pi 安全禁用（GT-70–73），M21 兼容与并发验收（GT-74–75）及本地构建。
 
 词法路径策略无法检查符号链接、挂载、硬链接或上游的实际解析目标。OS 沙箱归入 v0.5。主机断言不解析 DNS，不证明最终连接地址，也不能限制上游工具内部发出的请求。租约只在本地治理层生效。
