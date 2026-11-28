@@ -8,10 +8,10 @@ import json
 from pathlib import Path
 from typing import Any
 
-from conftest import DrongoSandbox, wait_until
+from conftest import DrongoSandbox
 
 from drongo.cli.daemon import SOCKET_FILENAME, TOKEN_FILENAME, DaemonServer
-from drongo.config import DaemonConfig, DaemonHttpConfig
+from drongo.config import EXIT_OK, DaemonConfig, DaemonHttpConfig
 
 
 def write_daemon_block(
@@ -48,8 +48,7 @@ async def running_daemon(
     idle_ttl_ms: int = 300000,
     http: DaemonHttpConfig | None = None,
 ):
-    """Start the in-process drongod; the socket file signals readiness. Stop is
-    always delivered (graceful), and the socket/token/pid files must be gone after."""
+    """Wait for all configured listeners before yielding the daemon."""
     daemon_config = DaemonConfig(
         http=http if http is not None else DaemonHttpConfig(),
         idle_ttl_ms=idle_ttl_ms,
@@ -60,16 +59,40 @@ async def running_daemon(
         env=sandbox.env,
         cwd=sandbox.root,
     )
-    task = asyncio.create_task(server.serve(daemon_config=daemon_config))
-    socket_path = sandbox.state_dir / SOCKET_FILENAME
-    await wait_until(socket_path.exists, timeout=10.0, what="drongod socket")
+    ready_event = asyncio.Event()
+
+    def ready(code: int) -> None:
+        assert code == EXIT_OK
+        ready_event.set()
+
+    task = asyncio.create_task(server.serve(daemon_config=daemon_config, ready=ready))
+    waiter = asyncio.create_task(ready_event.wait())
+    try:
+        try:
+            done, _ = await asyncio.wait(
+                {task, waiter}, timeout=10.0, return_when=asyncio.FIRST_COMPLETED
+            )
+            if task in done:
+                code = task.result()
+                raise RuntimeError(f"drongod exited during startup with code {code}")
+            if waiter not in done:
+                raise TimeoutError("timed out waiting for drongod readiness")
+        finally:
+            waiter.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await waiter
+    except BaseException:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
     try:
         yield server
     finally:
         server._stop.set()
         await asyncio.wait_for(task, timeout=15.0)
         assert server.stopped_cleanly
-        assert not socket_path.exists()
+        assert not (sandbox.state_dir / SOCKET_FILENAME).exists()
 
 
 async def free_port() -> int:

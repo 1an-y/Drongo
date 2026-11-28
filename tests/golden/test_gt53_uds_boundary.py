@@ -14,7 +14,7 @@ import sys
 from contextlib import suppress
 
 import pytest
-from conftest import DrongoSandbox, lock_for_wrap, wait_until, wrapped
+from conftest import DrongoSandbox, lock_for_wrap, wrapped
 from daemon_gt_helpers import (
     assert_private,
     free_port,
@@ -124,7 +124,10 @@ async def test_gt53_cli_shutdown_reaps_connected_upstream(
     sock = sandbox.state_dir / SOCKET_FILENAME
     token = sandbox.state_dir / TOKEN_FILENAME
     try:
-        await wait_until(token.exists)
+        assert daemon.stderr is not None
+        startup = await asyncio.wait_for(daemon.stderr.readline(), timeout=10)
+        assert startup.startswith(b"[drongo] drongod: listening on "), startup
+        assert token.exists()
         assert_private(sock, file_mode=0o600)
         async with wrapped(sandbox, daemon_mode="require") as proxy:
             assert await proxy.reach_ready() == ["read_file"]
