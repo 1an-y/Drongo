@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from drongo.config import (
+    EXIT_CONFIG_ERROR,
     ConfigError,
     find_workspace_config,
     load_config,
@@ -221,3 +222,68 @@ def test_workspace_discovery_stops_at_git_and_home(tmp_path: Path) -> None:
     ws_cfg = load_workspace_config(found)
     assert ws_cfg.profile is None
     assert ws_cfg.extra_deny == ("filesystem.write_*",)
+
+
+def test_profiles_take_an_optional_require_approval_list(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "drongo.yaml"
+    cfg_path.write_text(SPEC_SAMPLE_YAML, encoding="utf-8")
+    env = {"HOME": str(tmp_path), "DRONGO_STATE_DIR": str(tmp_path / "state")}
+
+    # Omitted everywhere: v0.1 behaviour, nothing asks for approval.
+    for profile in load_config(cfg_path, env=env).profiles.values():
+        assert profile.require_approval == ()
+
+    gated = SPEC_SAMPLE_YAML.replace(
+        '    deny: []\n\n  coding:',
+        '    deny: []\n    require_approval: ["filesystem.write_*"]\n\n  coding:',
+    )
+    cfg_path.write_text(gated, encoding="utf-8")
+    default = load_config(cfg_path, env=env).profiles["default"]
+
+    assert default.require_approval == ("filesystem.write_*",)
+    assert default.to_policy().require_approval == ("filesystem.write_*",)
+    assert default.deny == ()  # the default profile still must not carry deny rules
+    assert default.allow == ("filesystem.read_*", "filesystem.list_*")
+
+
+@pytest.mark.parametrize("value", ['"filesystem.*"', "null", "[42]", '["missing_dot"]'])
+def test_require_approval_rejects_anything_but_a_list_of_valid_patterns(tmp_path: Path, value: str) -> None:
+    cfg_path = tmp_path / "drongo.yaml"
+    cfg_path.write_text(
+        SPEC_SAMPLE_YAML.replace("    deny: []\n", f"    deny: []\n    require_approval: {value}\n"),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError, match="require_approval") as exc_info:
+        load_config(cfg_path, env={"HOME": str(tmp_path), "DRONGO_STATE_DIR": str(tmp_path / "state")})
+
+    assert exc_info.value.exit_code == EXIT_CONFIG_ERROR
+
+
+def test_workspace_config_takes_extra_require_approval_but_no_grant_field(tmp_path: Path) -> None:
+    path = tmp_path / ".drongo.yaml"
+    path.write_text(
+        'schema_version: "0.1"\n'
+        'extra_deny: ["filesystem.delete_*"]\n'
+        'extra_require_approval: ["filesystem.write_*"]\n',
+        encoding="utf-8",
+    )
+    workspace = load_workspace_config(path)
+    assert workspace.extra_require_approval == ("filesystem.write_*",)
+    assert workspace.extra_deny == ("filesystem.delete_*",)
+    assert workspace.profile is None
+
+    path.write_text('schema_version: "0.1"\n', encoding="utf-8")
+    bare = load_workspace_config(path)
+    assert bare.extra_require_approval == () and bare.extra_deny == ()
+
+    # A workspace may tighten, never grant: both grant-shaped keys are refused.
+    for field in ("allow", "require_approval"):
+        path.write_text(f'schema_version: "0.1"\n{field}: ["*"]\n', encoding="utf-8")
+        with pytest.raises(ConfigError, match=field) as exc_info:
+            load_workspace_config(path)
+        assert exc_info.value.exit_code == EXIT_CONFIG_ERROR
+
+    path.write_text('schema_version: "0.1"\nextra_require_approval: "filesystem.*"\n', encoding="utf-8")
+    with pytest.raises(ConfigError, match="extra_require_approval"):
+        load_workspace_config(path)

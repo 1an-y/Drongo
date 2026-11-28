@@ -1,6 +1,6 @@
 # Drongo 协议兼容性与运行时规范（Protocol Compatibility — M00 Freeze）
 
-> 唯一事实来源：[`SPEC-v0.1.md`](SPEC-v0.1.md)（v0.1.1 冻结基线 §4.3、§5）。
+> 唯一事实来源：[`SPEC-v0.1.md`](SPEC-v0.1.md)（v0.1.1 冻结基线 §4.3、§5）。`v0.2` 对客户端可见的协议行为增量见 §9，唯一事实来源为 [`SPEC-v0.2.md`](SPEC-v0.2.md)。
 
 ## 1. 支持的 MCP 协议版本白名单
 
@@ -34,7 +34,7 @@ Drongo 覆盖客户端与服务端双向所有 JSON-RPC 2.0 方法。**任何未
 | Client → Server | `notifications/initialized` | **允许** | 触发代理进入首次完整性校验（`VERIFYING_INITIAL`） |
 | Client → Server | `ping` | **允许** | 协议存活探测 |
 | Client → Server | `tools/list` | **拦截（校验 + 过滤）** | 若处于 `VERIFYING_INITIAL`/`REVERIFYING` 则等待当前在途校验 Future（受 `probe_timeout_ms` 限制）；转入 `READY` 后一次性返回经 $P_{\text{eff}}$ 过滤的全量工具并移除 `nextCursor`（失败返回 `-32002`/`-32005`） |
-| Client → Server | `tools/call` | **拦截（FSM + 策略强校验）** | 仅 `READY` 且 `integrity_verified=True` 可放行；**先检策略**（不通过即返 `-32003`），再校验 L3 锁清单（不存在返 `-32004`）；若 Server 不在 $S_{\text{eff}}$ 则进入零工具存根模式不启上游进程 |
+| Client → Server | `tools/call` | **拦截（FSM + 策略强校验）** | 仅 `READY` 且 `integrity_verified=True` 可放行；**先检策略**（不通过即返 `-32003`），再校验 L3 锁清单（不存在返 `-32004`）；若 Server 不在 $S_{\text{eff}}$ 则进入零工具存根模式不启上游进程。`v0.2` 起在策略与 L3 之后增加 `UNKNOWN` 闸门与审批环节，见 §9 |
 | Client → Server | `notifications/cancelled` | **允许（映射转译）** | 仅允许取消已登记的客户端 in-flight 请求 ID（将 `client_id` 映射为 `upstream_id`） |
 | Client → Server | `resources/list` / `resources/read` / `resources/templates/list` / `resources/subscribe` | **默认拒绝** (`-32008`) | `v0.1` 暂不开放资源通道，上游零收到 |
 | Client → Server | `prompts/list` / `prompts/get` | **默认拒绝** (`-32008`) | `v0.1` 暂不开放 Prompt 通道，上游零收到 |
@@ -102,10 +102,11 @@ can_forward = (
 | `-32003` | `POLICY_DENIED` | 策略拒绝（不满足 $P_{\text{eff}}$ 或被 `extra_deny` 拦截） |
 | `-32004` | `UNKNOWN_TOOL` | 调用工具不在已锁定 L3 清单中 |
 | `-32005` | `UPSTREAM_TIMEOUT` | 上游握手或内部重检超时（或分页超限熔断） |
-| `-32006` | `RESERVED_V02` | `v0.2` 保留错误码位（`v0.1` 不使用） |
+| `-32006` | `APPROVAL_DENIED` / `APPROVAL_TIMEOUT` | `v0.1` 为保留位 `RESERVED_V02`；`v0.2` 起用于审批被人工拒绝或看门狗超时（见 §9） |
 | `-32007` | `SERVER_NOT_READY` | 处于 `STARTING` / `VERIFYING_INITIAL` / `REVERIFYING` 阶段 |
 | `-32008` | `METHOD_NOT_ALLOWED` | 命中 Method Policy Matrix 默认拒绝规则 |
 | `-32009` | `UNSUPPORTED_PROTOCOL_VERSION` | 协商的 MCP 协议版本不在 `SUPPORTED_PROTOCOL_VERSIONS` 白名单中 |
+| `-32010` | `EXECUTION_STATE_UNKNOWN` | `v0.2` 新增：同键调用存在未解决的 `UNKNOWN` 执行记录，阻断盲目重试（见 §9） |
 
 ## 7. 全分页抓取、L3 对象完整性与指标命名
 
@@ -123,3 +124,28 @@ can_forward = (
 3. **首次校验期间的 `list_changed`**：`VERIFYING_INITIAL` 期间收到通知只置 `reverify_dirty`，本轮通过后迁入 `REVERIFYING` 串行补检；任何时刻至多一个探针。
 4. **等待方不得挂起**：校验的失败处理代码自身异常时，等待中的 `tools/list` 仍得到 `-32002`。
 5. **无上游的本地应答**：零工具存根、缺锁存根、漂移锁定存根均本地应答 `initialize` / `ping`（白名单内版本原样返回，否则返回最新受支持版本）；存根永不启动上游进程。
+
+## 9. `v0.2` 增量：审批、执行态与出口脱敏
+
+完整条款见 [`SPEC-v0.2.md`](SPEC-v0.2.md) §5 ~ §8。与协议行为直接相关的部分：
+
+1. **`tools/call` 的处理顺序**：`FSM 就绪 → 策略 → L3 成员 → UNKNOWN 闸门 → 审批`。非 `READY` 返回 `-32007`、策略 `DENY` 返回 `-32003`、不在 L3 清单返回 `-32004`，均与 `v0.1` 相同；此后才轮到 `-32010` 与审批。
+2. **`-32006`**：`data.reason` 为 `APPROVAL_DENIED`（人工拒绝）或 `APPROVAL_TIMEOUT`（看门狗超时），并附 `approval_id`。对外消息是固定文案，不含工具参数原值。
+3. **`-32010`**：`data.reason = "EXECUTION_STATE_UNKNOWN"`，并附待核查的 `exec_id`。
+4. **等待审批不阻塞会话**：等待是一个独立的挂起任务，`ping` 与 `tools/list` 照常应答。`tools/list` 自 `M09` 起返回判定为 `ALLOW` 与 `REQUIRE_APPROVAL` 的工具，工具定义对象不改写。
+5. **审批被作废时的应答**：进入 `REVERIFYING` 时在途审批转 `CANCELLED`，等待中的调用返回 `-32007`；进入 `DRIFT_LOCKED` 时返回 `-32002`；会话关闭时调用随连接结束。
+6. **放行条件**：§5.1 的 `can_forward` 扩展为
+
+   ```python
+   can_forward = (
+       runtime.state == RuntimeState.READY
+       and runtime.integrity_verified is True
+       and (
+           policy_decision.action == DecisionAction.ALLOW
+           or (policy_decision.action == DecisionAction.REQUIRE_APPROVAL and approval_consumed)
+       )
+   )
+   ```
+
+7. **出口脱敏对响应的影响**：转发给客户端的 `tools/call` 响应中，命中密钥值的字符串被替换为 `[REDACTED:SECRET:KEY_NAME]`；响应仍是合法 JSON-RPC 2.0，`id` 类型保真不变，其余字段不受影响。脱敏只作用于 `tools/call` 响应，`tools/list`、`ping` 与通知不经过它。
+8. **过渡期（`M07` ~ `M08`）**：`REQUIRE_APPROVAL` 按 `POLICY_DENIED`（`-32003`）处理，`tools/list` 不列出该工具。

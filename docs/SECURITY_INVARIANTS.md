@@ -1,6 +1,8 @@
 # Drongo 安全不变量清单（Security Invariants — M00 Freeze）
 
 > 唯一事实来源：[`SPEC-v0.1.md`](SPEC-v0.1.md)（v0.1.1 冻结基线）。本文定义全系统不可违背的 18 条安全与架构不变量（`INV-01` ~ `INV-18`），并与 [`THREAT_MODEL.md`](THREAT_MODEL.md)（`T-01` ~ `T-11`）及 [`ACCEPTANCE_TESTS.md`](ACCEPTANCE_TESTS.md)（`GT-01` ~ `GT-30`）建立双向可追踪映射。
+>
+> `v0.2` 在此之上新增 5 条增量不变量（`INV-19` ~ `INV-23`，见 §3），并点名修订了其中 6 条 `v0.1` 条文；`v0.2` 的唯一事实来源是 [`SPEC-v0.2.md`](SPEC-v0.2.md)。
 
 ## 1. 安全不变量目录（`INV-01` ~ `INV-18`）
 
@@ -62,4 +64,51 @@
 | **GT-29** | 备份权限与异常脱敏 | `INV-17` | `T-11` | `M05` | `DRONGO_STATE_DIR` 权限 `0700`、备份与审计 `0600`，异常堆栈与日志无明文密钥 |
 | **GT-30** | 不兼容协议版本处理 | `INV-08` | `T-08` | `M02` | 上游协商返回白名单外版本（如 `2026-07-28`），代理拒入 `READY` 并返回 `-32009` |
 
-> **注**：未被 `GT-01~30` 直接命名的两条横向不变量由对应阶段的专项验收门禁兜底：`INV-06`（探针信任门禁 Exit Code `6` 与 L2 四级输出）在 `M03` 专项测试验证；`INV-18`（10 模块边界与极简依赖）在 `M00–M06` 全程由 `scripts/check_dependencies.py` 自动验证。
+> **注**：未被 `GT-01~30` 直接命名的两条横向不变量由对应阶段的专项验收门禁兜底：`INV-06`（探针信任门禁 Exit Code `6` 与 L2 四级输出）在 `M03` 专项测试验证；`INV-18`（10 模块边界与极简依赖）在 `M00–M06` 全程由 `scripts/check_dependencies.py` 自动验证（`M07–M11` 同样适用）。
+
+## 3. `v0.2` 增量不变量（`INV-19` ~ `INV-23`）
+
+> 唯一事实来源：[`SPEC-v0.2.md`](SPEC-v0.2.md)（v0.2.0，`M07` 冻结）。威胁编号 `T-12` ~ `T-15` 见 [`THREAT_MODEL.md`](THREAT_MODEL.md) §5，验收项 `GT-31` ~ `GT-45` 见 [`ACCEPTANCE_TESTS.md`](ACCEPTANCE_TESTS.md) §2.6。
+
+### 3.1 增量不变量目录
+
+| 编号 | 名称 | 规范性约束（Normative Invariant） | 实施模块 | 违约信号（错误码/退出码） | 缓解威胁 | 关联验收项 |
+| --- | --- | --- | --- | --- | --- | --- |
+| **INV-19** | 三态策略与工作区单调收紧 | `policy` 仍为零 I/O 纯函数，判定扩展为 `ALLOW` / `REQUIRE_APPROVAL` / `DENY`；单 Profile 判定顺序 **MUST** 为 `显式 deny → 显式 require_approval → 显式 allow → 引擎内置默认 DENY`；跨 $P_{\text{user}}$ 与 $P_{\text{workspace}}$ **MUST** 逐工具取更严格的一侧（`DENY` ≻ `REQUIRE_APPROVAL` ≻ `ALLOW`）；`extra_require_approval` **MUST** 只把 `ALLOW` 收紧为 `REQUIRE_APPROVAL`；`.drongo.yaml` **MUST NOT** 包含 `allow` 或工作区级 `require_approval`；不含审批规则的配置，判定 **MUST** 与 `v0.1` 逐一相同 | `policy`, `config` | Exit Code `3`（非法字段或模式）/ `-32003`（过渡期按拒绝处理） | `T-03`, `T-12` | `GT-31`, `GT-32`, `GT-33` |
+| **INV-20** | 一次性审批强绑定与看门狗默认拒绝 | 审批 **MUST** 默认且仅支持 `once`，审批单绑定会话、Server、工具名、当前已验证的 L3 工具哈希与参数的 RFC 8785 哈希；`expires_at` 在创建时固定，到期 **MUST** 以 CAS `PENDING → EXPIRED`；人工决策与超时共用同一组 CAS 条件，同一审批单 **MUST** 至多派发一次；进入 `REVERIFYING` / `DRIFT_LOCKED` / 关闭时 **MUST** 批量作废在途审批；落库 **MUST NOT** 含工具参数原值与密钥值；等待审批 **MUST NOT** 阻塞 `ping` 与 `tools/list` | `runtime`, `storage`, `cli` | `-32006`（`APPROVAL_DENIED` / `APPROVAL_TIMEOUT`） | `T-11`, `T-12` | `GT-37`, `GT-38`, `GT-39`, `GT-40` |
+| **INV-21** | 派发台账与 `UNKNOWN` 盲目重试阻断 | 每条转发给上游的 `tools/call` **MUST** 在写入 `stdin` 之前以事务提交 `DISPATCHED`（带审批单时在同一事务内 CAS 为 `CONSUMED`）；回包 **MUST** 收口为 `COMPLETED` 或 `FAILED`；会话已关闭或 PID 已不存在的 `DISPATCHED` 记录 **MUST** CAS 为 `UNKNOWN`；同键 `(server, tool, args_jcs_sha256)` 存在未解决的 `UNKNOWN` 时，同参调用 **MUST** 返回 `-32010`，直到人工 `drongo state resolve` | `runtime`, `storage`, `cli` | `-32010`（`EXECUTION_STATE_UNKNOWN`） | `T-13` | `GT-35`, `GT-41`, `GT-42` |
+| **INV-22** | 出口密钥值脱敏 | 转发 `tools/call` 响应之前，**MUST** 对响应中所有字符串扫描该上游本次注入的 `secrets` 值及其 Base64、URL 编码变体，命中 **MUST** 替换为 `[REDACTED:SECRET:KEY_NAME]` 并记入审计；审计 **MUST NOT** 含密钥值 | `runtime` | 审计事件 `EGRESS_REDACTED` | `T-14` | `GT-43` |
+| **INV-23** | SQLite 权威状态的私有权限与 Fail-Closed | `state.db` 固定位于 `DRONGO_STATE_DIR`（`0700`），主库与 `-wal` / `-shm` 文件 **MUST** 为 `0600`；每次连接 **MUST** 设置 `journal_mode = WAL`、`synchronous = FULL`、`foreign_keys = ON`、`busy_timeout = 5000`，无法建立时 **MUST** 拒绝工作；所有状态推进 **MUST** 是事务内的条件更新（CAS）；损坏或不支持的 Schema **MUST** 拒绝工作，**MUST NOT** 覆盖、重建、降级或退回内存实现；`sqlite_state.py` 与 `audit.py` **MUST** 互不导入 | `storage` | `wrap` Exit Code `3`；`approve` / `state` Exit Code `5`；`GT-34` 的 `stat` 权限断言 | `T-15` | `GT-34`, `GT-36` |
+
+### 3.2 对 `v0.1` 不变量的修订
+
+以下 `v0.1` 条文自 `v0.2` 起按 [`SPEC-v0.2.md`](SPEC-v0.2.md) 修订，其余条文原样继续适用：
+
+| 不变量 | 修订内容 | 依据 |
+| --- | --- | --- |
+| `INV-01` | 判定顺序由 `显式 deny → 显式 allow → 内置默认 DENY` 修订为三态顺序（`INV-19`）；`require_approval` 是带条件的授予，无需在 `allow` 重复书写 | `SPEC-v0.2.md` §3.2 |
+| `INV-02` | `tools/list` 自 `M09` 起返回判定为 `ALLOW` 与 `REQUIRE_APPROVAL` 的工具；放行条件扩展为 `ALLOW`，或 `REQUIRE_APPROVAL` 且审批单已在派发事务中 `CONSUMED` | `SPEC-v0.2.md` §3.4、§8 |
+| `INV-03` | `.drongo.yaml` 的允许字段新增 `extra_require_approval`（`allow` 仍禁止）；$P_{\text{eff}}$ 由“二态交集”推广为“逐工具取更严格一侧，再应用 `extra_deny` 与 `extra_require_approval`” | `SPEC-v0.2.md` §3.3 |
+| `INV-11` | 核心放行不变量的策略条件扩展为 `ALLOW`，或 `REQUIRE_APPROVAL` 且审批单已 `CONSUMED`；验证状态变化时 **MUST** 作废在途审批 | `SPEC-v0.2.md` §5.6、§8 |
+| `INV-17` | 强制 `0600` 的状态文件集合新增 `state.db`、`state.db-wal`、`state.db-shm`；出口脱敏的审计记录只写密钥变量名 | `SPEC-v0.2.md` §4.1、§7 |
+| `INV-18` | `StateStore` 域新增 `sqlite_state.py`，依赖检查器的分离规则收紧为同时覆盖它；持久化只用标准库 `sqlite3`，依赖零新增 | `SPEC-v0.2.md` §1.1、§1.2 |
+
+### 3.3 `v0.2` Golden Tests 反向映射（`GT-31` ~ `GT-45`）
+
+| 验收编号 | 验收名称 | 主不变量 | 关联威胁 | 里程碑 | 核心确定性断言 |
+| --- | --- | --- | --- | --- | --- |
+| **GT-31** | 三态优先级 | `INV-19` | `T-12` | `M07` | 同一 Profile 内 `deny`、`require_approval`、`allow` 重叠时按序判定；仅命中 `require_approval` 即得 `REQUIRE_APPROVAL` |
+| **GT-32** | 工作区单调收紧 | `INV-19` | `T-12` | `M07` | 用户与工作区 9 种组合恒取更严一侧；`extra_require_approval` 只收紧 `ALLOW`；不含审批规则的配置与 `v0.1` 判定相同 |
+| **GT-33** | `.drongo.yaml` 禁止借审批提权 | `INV-19`, `INV-03` | `T-03`, `T-12` | `M07` | 工作区叠加 `extra_require_approval: ["*"]` 与更宽 `profile` 后，`DENY` 仍 `DENY`、`REQUIRE_APPROVAL` 不被放宽；`allow` 与非法取值 Exit Code `3` |
+| **GT-34** | 权限与并发锁 | `INV-23` | `T-15` | `M08` | 目录 `0700`、主库与 WAL/SHM `0600`；两进程并发决策同一审批恰一个生效 |
+| **GT-35** | 真实 `SIGKILL` 后 `DISPATCHED` 转 `UNKNOWN` | `INV-21`, `INV-23` | `T-13` | `M08` | 代理被 `SIGKILL` 后滞留的 `DISPATCHED` 在清扫时转 `UNKNOWN`；PID 存活者不改写 |
+| **GT-36** | Schema 损坏 Fail-Closed | `INV-23` | `T-15` | `M08` | 非数据库、缺迁移记录、版本超限、缺列四种情形均拒绝工作且原文件逐位不变 |
+| **GT-37** | Watchdog 超时默认拒绝 | `INV-20` | `T-12` | `M09` | 到期返回 `-32006` 且 `data.reason = "APPROVAL_TIMEOUT"`，上游零收到；等待期间 `ping` 与 `tools/list` 正常 |
+| **GT-38** | 人工批准与超时 CAS 竞态零双放行 | `INV-20` | `T-12` | `M09` | 任意竞态时序下同一审批单至多派发一次，或到期零派发 |
+| **GT-39** | 等待审批期间 `list_changed` 作废审批单 | `INV-20`, `INV-11` | `T-06`, `T-12` | `M09` | 在途审批转 `CANCELLED`，客户端收 `-32007` 或 `-32002`，迟到的批准不生效 |
+| **GT-40** | `args_jcs_sha256` 脱敏落库零明文 | `INV-20`, `INV-17` | `T-11` | `M09` | `state.db` 全文件不含密钥值，哈希等于参数 RFC 8785 摘要，预览脱敏且截断 |
+| **GT-41** | `UNKNOWN` 阻断同参重试 | `INV-21` | `T-13` | `M10` | 未解决 `UNKNOWN` 存在时同参调用返回 `-32010`，不同参数不受影响 |
+| **GT-42** | `state resolve` 后恢复放行 | `INV-21` | `T-13` | `M10` | 解决后同参调用恢复常规判定；重复解决返回 `1`，空 `--note` 返回 `3` |
+| **GT-43** | 出口响应密钥脱敏 | `INV-22` | `T-14` | `M10` | 明文、标准与 URL-safe Base64、URL 编码形式全部被替换，相似文本不被误改 |
+| **GT-44** | 全流程并发与无任务泄漏 | `INV-20`, `INV-21` | `T-06`, `T-13` | `M10` | 混合并发下每笔调用恰一个终态，会话结束后无残留任务与孤儿进程 |
+| **GT-45** | `v0.1` 锁文件与配置无缝升级 | `INV-18`, `INV-04` | — | `M11` | 不含 `v0.2` 字段的配置与锁文件在 `v0.2` 下行为不变；策略不参与启动哈希 |

@@ -1,4 +1,4 @@
-"""Effective permission resolver combining user cap, workspace config, and extra_deny."""
+"""Effective policy resolver combining user cap, workspace config, extra_deny and extra_require_approval."""
 
 from __future__ import annotations
 
@@ -37,7 +37,8 @@ def resolve_effective_policy(
     cli_profile: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> ResolvedEffectiveConfig:
-    """Compute P_eff = (P_user ∩ P_workspace) \\ D_extra with strict precedence."""
+    """Resolve the user cap, the optional workspace profile and the workspace's extra
+    restrictions with strict precedence (SPEC-v0.2 §3.3)."""
     environ = os.environ if env is None else env
     workspace_dir = resolve_workspace_dir(cwd)
     home_dir = resolve_home_dir(environ)
@@ -70,11 +71,9 @@ def resolve_effective_policy(
     ws_config: WorkspaceConfig | None = None
     ws_policy = None
     ws_profile_name: str | None = None
-    extra_deny: tuple[str, ...] = ()
 
     if ws_path is not None:
         ws_config = load_workspace_config(ws_path)
-        extra_deny = ws_config.extra_deny
         if ws_config.profile is not None:
             _require_defined_profile(
                 config,
@@ -87,7 +86,8 @@ def resolve_effective_policy(
     effective_policy = EffectivePolicy(
         user_profile=user_policy,
         workspace_profile=ws_policy,
-        extra_deny=extra_deny,
+        extra_deny=ws_config.extra_deny if ws_config else (),
+        extra_require_approval=ws_config.extra_require_approval if ws_config else (),
     )
 
     return ResolvedEffectiveConfig(

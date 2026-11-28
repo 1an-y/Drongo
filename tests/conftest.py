@@ -42,6 +42,21 @@ DEFAULT_PROFILES_YAML = """  default:
     deny: ["mock.delete_*"]
 """
 
+#: `write_file` needs a human, everything else is as in v0.1 (SPEC-v0.2 examples).
+APPROVAL_PROFILES_YAML = """  default:
+    description: "Read-only baseline; writes need a human"
+    servers: ["mock"]
+    allow: ["mock.read_*"]
+    deny: []
+    require_approval: ["mock.write_*"]
+
+  coding:
+    description: "Read and write"
+    servers: ["mock"]
+    allow: ["mock.read_*", "mock.write_*"]
+    deny: ["mock.delete_*"]
+"""
+
 
 def make_tool(name: str, description: str | None = None) -> dict[str, Any]:
     """Build a deterministic tool definition with nested inputSchema objects."""
@@ -175,14 +190,19 @@ class DrongoSandbox:
         *,
         profiles_yaml: str = DEFAULT_PROFILES_YAML,
         probe_timeout_ms: int = 3000,
+        approval_timeout_ms: int | None = None,
         on_list_changed: str = "reverify",
         clients: Sequence[str] = (),
     ) -> None:
         """Write a complete drongo.yaml around a pre-indented `servers:` block.
 
         `clients` names the clients to declare (see CLIENT_SPECS); their files live under
-        `root/clients` and are written with `write_client`.
+        `root/clients` and are written with `write_client`. `approval_timeout_ms` emits
+        the M09 defaults field; omitted keeps the config in its v0.1 shape.
         """
+        defaults_extra = (
+            "" if approval_timeout_ms is None else f"  approval_timeout_ms: {approval_timeout_ms}\n"
+        )
         blocks = ""
         for name in clients:
             adapter, _ = CLIENT_SPECS[name]
@@ -203,6 +223,7 @@ class DrongoSandbox:
             "  on_drift: \"block\"\n"
             f"  on_list_changed: \"{on_list_changed}\"\n"
             f"  probe_timeout_ms: {probe_timeout_ms}\n"
+            f"{defaults_extra}"
             "  audit_log: \"${DRONGO_STATE_DIR}/audit.jsonl\"\n\n"
             f"servers:\n{servers_yaml}\n"
             f"profiles:\n{profiles_yaml}"
@@ -253,12 +274,15 @@ class DrongoSandbox:
 
         This is the only deterministic way to kill a sync at one exact point (GT-27) or to
         reach an uncaught exception from outside the process (GT-29): the patch lives in the
-        test, never in the product.
+        test, never in the product. stdin is an empty pipe: `wrap` sees an immediate client
+        EOF (a /dev/null fd cannot be registered with the event loop) instead of waiting on
+        the test runner's terminal.
         """
         return subprocess.run(
             [sys.executable, "-c", f"{launcher}\nfrom drongo.cli.main import main\nmain()", *argv],
             cwd=self.root,
             env=self.env,
+            input="",
             capture_output=True,
             text=True,
             timeout=timeout,

@@ -17,6 +17,7 @@ class DefaultsConfig:
     on_drift: str
     on_list_changed: str
     probe_timeout_ms: int
+    approval_timeout_ms: int
     audit_log_raw: str
     audit_log: Path
 
@@ -76,6 +77,7 @@ class ProfileConfig:
     servers: tuple[str, ...]
     allow: tuple[str, ...]
     deny: tuple[str, ...]
+    require_approval: tuple[str, ...] = ()
 
     def to_policy(self) -> ProfilePolicy:
         return ProfilePolicy(
@@ -83,6 +85,7 @@ class ProfileConfig:
             servers=frozenset(self.servers),
             allow=self.allow,
             deny=self.deny,
+            require_approval=self.require_approval,
         )
 
 
@@ -110,6 +113,7 @@ class WorkspaceConfig:
     schema_version: str
     profile: str | None
     extra_deny: tuple[str, ...]
+    extra_require_approval: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

@@ -5,12 +5,15 @@ storage together, so it is where they are composed. stdout carries JSON-RPC fram
 every diagnostic goes to stderr or the audit stream.
 
 Exit codes: 0 when the client closes (whatever the session's final state), 3 for an
-invalid configuration, an undefined server or an unknown profile.
+invalid configuration, an undefined server, an unknown profile, or a `state.db` that is
+corrupt, unsupported or otherwise unusable (never a silent fallback to memory,
+SPEC-v0.2 §4.5).
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 import signal
 import sys
 from collections.abc import Callable, Iterator, Mapping
@@ -20,6 +23,7 @@ from typing import Any
 
 from drongo.cli.servers import ServerStatus, compute_server_status, evaluate_local_exec
 from drongo.config import (
+    EXIT_CONFIG_ERROR,
     EXIT_OK,
     ConfigError,
     DrongoConfig,
@@ -50,7 +54,12 @@ from drongo.runtime import (
     requires_upstream,
     run_stub_session,
 )
-from drongo.storage import AuditSink, InMemoryStateStore
+from drongo.storage import (
+    HEARTBEAT_INTERVAL_S,
+    AuditSink,
+    SQLiteWALStateStore,
+    StateStoreError,
+)
 from drongo.transport import (
     StdioFrameReader,
     StdioFrameWriter,
@@ -168,13 +177,15 @@ async def _run_live(
     """Start the (already trusted and pinned) upstream and run the guarded bridge."""
     context = build_placeholder_context(cwd=cwd, env=env)
     try:
+        # Secrets resolve here, right before this server is launched (missing -> Exit 3);
+        # the session holds them in memory only, so approvals can mask them in previews.
+        secrets = resolve_server_secrets(server, env=env)
         managed = await spawn_stdio_process(
             server.expand_command(context),
             server.expand_args(context),
             env_allowlist=server.env_allowlist,
             env=server.expand_env(context),
-            # Resolved here, right before this server is launched (missing -> Exit Code 3).
-            secrets=resolve_server_secrets(server, env=env),
+            secrets=secrets,
             host_env=env,
             cwd=cwd,
         )
@@ -182,6 +193,7 @@ async def _run_live(
         raise ConfigError(
             f"Cannot start upstream command '{server.command}' for server '{server.name}': {exc}"
         ) from exc
+    session.set_secrets(secrets)
 
     stderr_task = asyncio.create_task(drain_stderr(managed.stderr, stderr=sys.stderr))
     bridge = StdioProtocolBridge(
@@ -214,6 +226,7 @@ async def _run_live(
         send_to_client=bridge.client_writer.write_message,
         request_upstream=request_upstream,
         reclaim_upstream=managed.terminate_process_group,
+        forward_client=bridge.forward_client_message,
     )
     try:
         with _graceful_termination() as stopped:
@@ -238,6 +251,15 @@ async def _run_live(
         await managed.terminate_process_group()
 
 
+async def _heartbeat_loop(store: SQLiteWALStateStore, session_id: str, stopped: asyncio.Event) -> None:
+    """Refresh the session row's heartbeat while the proxy is alive (SPEC-v0.2 §4.4)."""
+    while not stopped.is_set():
+        try:
+            await asyncio.wait_for(stopped.wait(), timeout=HEARTBEAT_INTERVAL_S)
+        except asyncio.TimeoutError:
+            store.touch_heartbeat(session_id)
+
+
 async def run_wrap(
     *,
     drongo_home: Path,
@@ -255,7 +277,19 @@ async def run_wrap(
 
     `client_reader`/`client_writer` default to this process's stdio; the observers
     receive the RuntimeSession and the bridge (tests use them to inspect FSM state).
+
+    The authoritative state store is opened first, and its crash sweep runs before any
+    session is registered: a corrupt or unsupported `state.db` fails the whole command
+    instead of degrading to an in-memory store.
     """
+    try:
+        store = SQLiteWALStateStore(
+            state_dir, workspace_path=os.path.realpath(str(cwd)) if cwd is not None else None
+        )
+        store.sweep()
+    except StateStoreError as exc:
+        print(f"drongo: error: {exc}", file=sys.stderr)
+        return EXIT_CONFIG_ERROR
     config = load_config(drongo_home / "drongo.yaml", cwd=cwd, env=env)
     if server_name not in config.servers:
         raise ConfigError(
@@ -281,12 +315,15 @@ async def run_wrap(
         lock_entry=lock_entry,
         on_list_changed=config.defaults.on_list_changed,
         probe_timeout_ms=config.defaults.probe_timeout_ms,
+        approval_timeout_ms=config.defaults.approval_timeout_ms,
         audit=audit,
-        store=InMemoryStateStore(),
+        store=store,
         drift_details=drift_details,
     )
     if session_observer is not None:
         session_observer(session)
+    heartbeat_stop = asyncio.Event()
+    heartbeat_task = asyncio.create_task(_heartbeat_loop(store, session.session_id, heartbeat_stop))
     audit.record(
         "SESSION_START",
         server=server_name,
@@ -314,5 +351,8 @@ async def run_wrap(
         await run_stub_session(client_reader, client_writer, session)
         return EXIT_OK
     finally:
+        heartbeat_stop.set()
+        await asyncio.gather(heartbeat_task, return_exceptions=True)
         session.mark_closed()
         audit.close()
+        store.close()

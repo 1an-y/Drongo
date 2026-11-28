@@ -251,21 +251,31 @@ def _resolve_import_from(
 
 
 def _storage_domain(module_path: str) -> str | None:
+    """Which side of the audit/state separation a storage module belongs to.
+
+    `audit` is its own domain; `redact` is the shared masking helper both sides use;
+    every other storage module belongs to the authoritative `state` side (including
+    `sqlite_state`), so a future state-side file cannot silently reach the audit stream.
+    """
     parts = module_path.split(".")
     if len(parts) >= 3 and parts[0] == "drongo" and parts[1] == "storage":
-        if parts[2] in {"audit", "state"}:
-            return parts[2]
+        if parts[2] == "audit":
+            return "audit"
+        if parts[2] != "redact":
+            return "state"
     return None
 
 
 def _storage_file_domain(src_drongo: Path, py_file: Path) -> str | None:
     rel = py_file.relative_to(src_drongo / "storage")
     first = rel.parts[0]
+    if first == "__init__.py":
+        return None  # the package's re-export surface, it touches both sides
     if first == "audit.py" or first == "audit":
         return "audit"
-    if first == "state.py" or first == "state":
-        return "state"
-    return None
+    if first == "redact.py" or first == "redact":
+        return None  # shared by both sides
+    return "state"  # state.py, sqlite_state.py and anything state-side added later
 
 
 def _check_source_files(root: Path, errors: list[str]) -> int:

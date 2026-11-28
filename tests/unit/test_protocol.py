@@ -7,6 +7,7 @@ import asyncio
 import pytest
 
 from drongo.protocol import (
+    approval_error,
     MAX_FRAME_BYTES,
     MAX_NOTIFICATION_FRAME_BYTES,
     SUPPORTED_PROTOCOL_VERSIONS,
@@ -152,7 +153,13 @@ def test_standardized_error_builders_and_frame_limits() -> None:
     assert policy_denied_error(2)["error"]["code"] == -32003
     assert unknown_tool_error(3)["error"]["code"] == -32004
     assert upstream_timeout_error(4)["error"]["code"] == -32005
-    assert DrongoErrorCode.RESERVED_V02 == -32006
+    # One wire code for both approval refusals; data.reason distinguishes them.
+    assert DrongoErrorCode.APPROVAL_DENIED == -32006
+    assert DrongoErrorCode.APPROVAL_TIMEOUT == -32006
+    assert DrongoErrorCode.EXECUTION_STATE_UNKNOWN == -32010
+    refusal = approval_error(9, reason="APPROVAL_TIMEOUT", approval_id="a1")
+    assert refusal["error"]["code"] == -32006
+    assert refusal["error"]["data"] == {"reason": "APPROVAL_TIMEOUT", "approval_id": "a1"}
     assert server_not_ready_error(5)["error"]["code"] == -32007
     assert method_not_allowed_error("x", "resources/read")["error"]["code"] == -32008
     assert unsupported_protocol_version_error(6, "2026-07-28")["error"]["code"] == -32009

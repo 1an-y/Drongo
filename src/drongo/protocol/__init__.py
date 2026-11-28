@@ -1,6 +1,7 @@
 """MCP JSON-RPC 2.0 protocol constants, version whitelist, method policy matrix, and error codes."""
 
 from drongo.protocol.errors import (
+    approval_error,
     JSONRPC_INTERNAL_ERROR,
     JSONRPC_INVALID_PARAMS,
     JSONRPC_INVALID_REQUEST,
@@ -82,6 +83,7 @@ __all__ = [
     "evaluate_method_policy",
     "is_supported_protocol_version",
     "is_valid_jsonrpc_id",
+    "approval_error",
     "lock_drift_error",
     "lock_missing_error",
     "make_error_response",

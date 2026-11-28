@@ -1,0 +1,805 @@
+"""SQLite WAL StateStore: the authoritative, crash-safe state of sessions, approvals and
+dispatched tool executions (SPEC-v0.2 §4, §6; ADR-006).
+
+`drongo wrap` and the approval / state CLIs are separate processes that share this one
+database: every state advance is a conditional update (CAS) inside a `BEGIN IMMEDIATE`
+transaction, so concurrent writers serialize instead of racing. The store stays inside
+the `state` domain of `storage`: it never imports `audit`, and the audit stream never
+imports it.
+
+Fail-closed: a database that is not a valid SQLite file, fails `quick_check`, carries an
+unsupported schema version or misses expected tables or columns is refused -- never
+overwritten, rebuilt or replaced by the in-memory store. All files live under
+`DRONGO_STATE_DIR` (0700): the database and its `-wal` / `-shm` sidecars are created
+under `umask 0077` and enforced to 0600 on every open.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import time
+import uuid
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, Iterator, Sequence
+
+from drongo.storage.state import (
+    CLOSED_STATE,
+    READY_STATE,
+    VERIFICATION_OUTCOMES,
+    ApprovalLedger,
+    SessionRecord,
+    StateStore,
+    StateTransition,
+    VerificationRecord,
+    _utc_now,
+)
+
+STATE_DB_FILENAME = "state.db"
+SUPPORTED_SCHEMA_VERSION = 1
+#: Terminal execution records younger than this are kept (SPEC-v0.2 §6.5).
+EXECUTION_RETENTION_DAYS = 7
+BUSY_TIMEOUT_MS = 5000
+HEARTBEAT_INTERVAL_S = 5.0
+#: Concurrent first starts race for the initial WAL switch; a few short retries settle it.
+_OPEN_ATTEMPTS = 10
+_OPEN_RETRY_DELAY_S = 0.05
+
+FSM_STATES = ("STARTING", "VERIFYING_INITIAL", "READY", "REVERIFYING", "DRIFT_LOCKED", "CLOSED")
+APPROVAL_STATUSES = ("PENDING", "APPROVED", "DENIED", "EXPIRED", "CANCELLED", "CONSUMED")
+EXECUTION_STATES = ("PREPARED", "DISPATCHED", "COMPLETED", "FAILED", "UNKNOWN", "RESOLVED")
+#: Decisions a PENDING approval can be CAS-ed into.
+PENDING_DECISIONS = ("APPROVED", "DENIED", "EXPIRED", "CANCELLED")
+#: Terminal execution records that housekeeping may delete.
+TERMINAL_EXECUTION_STATES = ("COMPLETED", "FAILED", "RESOLVED")
+
+_MIGRATION_V1 = (
+    """
+    CREATE TABLE sessions (
+        session_id      TEXT PRIMARY KEY,
+        server_name     TEXT NOT NULL,
+        workspace_path  TEXT NOT NULL,
+        profile_name    TEXT NOT NULL,
+        fsm_state       TEXT NOT NULL CHECK (fsm_state IN
+                            ('STARTING', 'VERIFYING_INITIAL', 'READY', 'REVERIFYING', 'DRIFT_LOCKED', 'CLOSED')),
+        drift_reason    TEXT,
+        pid             INTEGER NOT NULL,
+        started_at      TEXT NOT NULL,
+        heartbeat_at    TEXT NOT NULL,
+        closed_at       TEXT
+    )
+    """,
+    """
+    CREATE TABLE approvals (
+        approval_id           TEXT PRIMARY KEY,
+        session_id            TEXT NOT NULL REFERENCES sessions(session_id),
+        server_name           TEXT NOT NULL,
+        tool_name             TEXT NOT NULL,
+        l3_tool_hash          TEXT NOT NULL,
+        args_jcs_sha256       TEXT NOT NULL,
+        args_preview_redacted TEXT NOT NULL,
+        status                TEXT NOT NULL CHECK (status IN
+                            ('PENDING', 'APPROVED', 'DENIED', 'EXPIRED', 'CANCELLED', 'CONSUMED')),
+        created_at            TEXT NOT NULL,
+        expires_at            TEXT NOT NULL,
+        decided_at            TEXT,
+        decided_by            TEXT,
+        decision_reason       TEXT
+    )
+    """,
+    "CREATE INDEX idx_approvals_pending ON approvals(status, expires_at)",
+    """
+    CREATE TABLE tool_executions (
+        exec_id         TEXT PRIMARY KEY,
+        session_id      TEXT NOT NULL REFERENCES sessions(session_id),
+        approval_id     TEXT REFERENCES approvals(approval_id),
+        server_name     TEXT NOT NULL,
+        tool_name       TEXT NOT NULL,
+        args_jcs_sha256 TEXT NOT NULL,
+        state           TEXT NOT NULL CHECK (state IN
+                            ('PREPARED', 'DISPATCHED', 'COMPLETED', 'FAILED', 'UNKNOWN', 'RESOLVED')),
+        dispatched_at   TEXT,
+        finished_at     TEXT,
+        error_code      INTEGER,
+        resolution_note TEXT
+    )
+    """,
+    "CREATE INDEX idx_exec_unknown ON tool_executions(server_name, tool_name, args_jcs_sha256, state)",
+)
+
+_EXPECTED_COLUMNS: dict[str, frozenset[str]] = {
+    "sessions": frozenset(
+        {"session_id", "server_name", "workspace_path", "profile_name", "fsm_state",
+         "drift_reason", "pid", "started_at", "heartbeat_at", "closed_at"}
+    ),
+    "approvals": frozenset(
+        {"approval_id", "session_id", "server_name", "tool_name", "l3_tool_hash",
+         "args_jcs_sha256", "args_preview_redacted", "status", "created_at", "expires_at",
+         "decided_at", "decided_by", "decision_reason"}
+    ),
+    "tool_executions": frozenset(
+        {"exec_id", "session_id", "approval_id", "server_name", "tool_name", "args_jcs_sha256",
+         "state", "dispatched_at", "finished_at", "error_code", "resolution_note"}
+    ),
+}
+_OUR_TABLES = frozenset(_EXPECTED_COLUMNS)
+
+
+class StateStoreError(Exception):
+    """The authoritative state store cannot be used; the caller must fail closed.
+
+    Raised for a corrupt or unsupported database and for a database that cannot be
+    written (lock timeout, full disk). Never raised for a CAS that simply did not match.
+    """
+
+
+def _pid_alive(pid: int) -> bool:
+    """True when a process with `pid` exists.
+
+    `ProcessLookupError` means it is gone; `PermissionError` means it exists but belongs
+    to another user, which still counts as alive (never sweep on an unclear answer).
+    """
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _parse_timestamp(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _format_timestamp(moment: datetime) -> str:
+    return moment.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+class SQLiteWALStateStore(StateStore, ApprovalLedger):
+    """The `state.db` backend of the `StateStore` contract plus the approval CAS lifecycle
+    (the `ApprovalLedger` capability) that M09 and M10 build on."""
+
+    def __init__(self, state_dir: Path, *, workspace_path: str | None = None, pid: int | None = None) -> None:
+        self.state_dir = state_dir
+        self.db_path = state_dir / STATE_DB_FILENAME
+        self._workspace_path = workspace_path or os.path.realpath(os.getcwd())
+        self._pid = os.getpid() if pid is None else pid
+        self._conn: sqlite3.Connection | None = None
+        self._open()
+
+    # -- open, migrate, verify ---------------------------------------------------
+
+    def _open(self) -> None:
+        """Connect under a private umask, enforce file modes, migrate and verify.
+
+        Everything runs before any other statement; any failure raises StateStoreError
+        and leaves the database file byte-for-byte as it was. Two processes starting at
+        the same moment serialize: switching a fresh database into WAL mode can fail with
+        an immediate "database is locked" while the other start is mid-migration (the
+        busy timeout does not apply to that lock), so lock errors are retried briefly
+        before the store refuses. Corruption and schema problems are never retried.
+        """
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.state_dir, 0o700)
+        previous_umask = os.umask(0o077)
+        try:
+            for attempt in range(_OPEN_ATTEMPTS):
+                try:
+                    self._connect_and_prepare()
+                    break
+                except sqlite3.OperationalError as exc:
+                    self._close_quietly()
+                    if "locked" not in str(exc).lower() or attempt + 1 == _OPEN_ATTEMPTS:
+                        raise StateStoreError(
+                            f"'{self.db_path}' is not a usable state database: {exc}"
+                        ) from exc
+                    time.sleep(_OPEN_RETRY_DELAY_S)
+                except sqlite3.Error as exc:
+                    self._close_quietly()
+                    raise StateStoreError(f"'{self.db_path}' is not a usable state database: {exc}") from exc
+                except StateStoreError:
+                    self._close_quietly()
+                    raise
+        finally:
+            os.umask(previous_umask)
+        self._enforce_file_modes()
+
+    def _connect_and_prepare(self) -> None:
+        self._conn = sqlite3.connect(str(self.db_path), isolation_level=None)
+        mode = self._conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+        if mode != "wal":
+            raise StateStoreError(
+                f"'{self.db_path}' cannot run in WAL mode (journal_mode={mode!r}); "
+                "refusing to work with a weaker journal."
+            )
+        self._conn.execute("PRAGMA synchronous=FULL")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+        self._verify_integrity()
+        self._preflight_tables()
+        self._migrate()
+        self._verify_schema()
+
+    def _verify_integrity(self) -> None:
+        result = self._conn.execute("PRAGMA quick_check").fetchone()
+        if result is None or result[0] != "ok":
+            raise StateStoreError(
+                f"'{self.db_path}' is corrupt (quick_check: {result[0] if result else 'no result'}); "
+                "refusing to touch it."
+            )
+
+    def _migrate(self) -> None:
+        """Create the bookkeeping table, then apply pending migrations, each in its own
+        transaction with the version re-read inside it, so concurrent first starts
+        serialize instead of replaying each other."""
+        assert self._conn is not None
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS schema_migrations ("
+            "version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
+        )
+        for version, statements in ((SUPPORTED_SCHEMA_VERSION, _MIGRATION_V1),):
+            with self._immediate():
+                current = self._conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
+                if current is not None and current > SUPPORTED_SCHEMA_VERSION:
+                    raise StateStoreError(
+                        f"'{self.db_path}' was written by a newer Drongo "
+                        f"(schema version {current} > {SUPPORTED_SCHEMA_VERSION}); refusing to open it."
+                    )
+                if current is not None and current >= version:
+                    continue
+                for statement in statements:
+                    self._conn.execute(statement)
+                self._conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                    (version, _utc_now()),
+                )
+
+    def _preflight_tables(self) -> None:
+        """Before any migration touches the file: a database that holds Drongo tables
+        without their migration record, or tables that are not Drongo's at all, is not
+        ours to repair."""
+        assert self._conn is not None
+        tables = {row[0] for row in self._conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        stranger = tables - {"schema_migrations"} - _OUR_TABLES
+        if stranger:
+            raise StateStoreError(
+                f"'{self.db_path}' holds tables that are not Drongo's ({sorted(stranger)}); "
+                "refusing to touch it."
+            )
+        if "schema_migrations" not in tables and (tables & _OUR_TABLES):
+            raise StateStoreError(
+                f"'{self.db_path}' has Drongo tables but no schema_migrations record; refusing to touch it."
+            )
+
+    def _verify_schema(self) -> None:
+        """The recorded version must match the expected tables and columns exactly; anything
+        else is a tampered or partially written database."""
+        assert self._conn is not None
+        tables = {row[0] for row in self._conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        versions = [row[0] for row in self._conn.execute("SELECT version FROM schema_migrations")]
+        if max(versions) > SUPPORTED_SCHEMA_VERSION:
+            raise StateStoreError(
+                f"'{self.db_path}' was written by a newer Drongo "
+                f"(schema version {max(versions)} > {SUPPORTED_SCHEMA_VERSION}); refusing to open it."
+            )
+        missing = _OUR_TABLES - tables
+        if missing:
+            raise StateStoreError(
+                f"'{self.db_path}' claims schema version {max(versions)} but misses {sorted(missing)}; "
+                "refusing to touch it."
+            )
+        for table, expected in _EXPECTED_COLUMNS.items():
+            present = {row[1] for row in self._conn.execute(f"PRAGMA table_info({table})")}
+            if present != expected:
+                raise StateStoreError(
+                    f"'{self.db_path}': columns of '{table}' do not match schema version "
+                    f"{max(versions)} (missing {sorted(expected - present)}, unexpected {sorted(present - expected)}); "
+                    "refusing to touch it."
+                )
+
+    def _enforce_file_modes(self) -> None:
+        os.chmod(self.state_dir, 0o700)
+        for suffix in ("", "-wal", "-shm"):
+            candidate = Path(f"{self.db_path}{suffix}")
+            if candidate.exists():
+                os.chmod(candidate, 0o600)
+
+    @contextmanager
+    def _immediate(self) -> Iterator[sqlite3.Connection]:
+        """One `BEGIN IMMEDIATE` transaction: commits, or rolls everything back."""
+        conn = self._require_conn()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass  # the connection is already unusable; the caller sees the real error
+            raise
+        else:
+            conn.execute("COMMIT")
+
+    @contextmanager
+    def _translated(self) -> Iterator[None]:
+        """Turn SQLite failures into StateStoreError; CAS misses stay `False` returns."""
+        try:
+            yield
+        except sqlite3.Error as exc:
+            raise StateStoreError(f"state database operation failed: {exc}") from exc
+
+    def _require_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise StateStoreError("The state store is closed.")
+        return self._conn
+
+    def close(self) -> None:
+        """Close the connection; SQLite then checkpoints and removes -wal / -shm."""
+        self._close_quietly()
+
+    def _close_quietly(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except sqlite3.Error:
+                pass
+            self._conn = None
+
+    # -- sessions (the StateStore contract) --------------------------------------
+
+    def open_session(self, server: str, *, profile: str, mode: str) -> SessionRecord:
+        with self._translated():
+            record = SessionRecord(
+                session_id=uuid.uuid4().hex,
+                server=server,
+                profile=profile,
+                mode=mode,
+                opened_at=_utc_now(),
+            )
+            with self._immediate() as conn:
+                conn.execute(
+                    "INSERT INTO sessions (session_id, server_name, workspace_path, profile_name, "
+                    "fsm_state, drift_reason, pid, started_at, heartbeat_at, closed_at) "
+                    "VALUES (?, ?, ?, ?, 'STARTING', NULL, ?, ?, ?, NULL)",
+                    (
+                        record.session_id,
+                        server,
+                        self._workspace_path,
+                        profile,
+                        self._pid,
+                        record.opened_at,
+                        record.opened_at,
+                    ),
+                )
+            return record
+
+    def record_transition(
+        self,
+        session_id: str,
+        transition: StateTransition,
+        *,
+        integrity_verified: bool,
+    ) -> None:
+        """Persist one FSM transition. `drift_reason` is only written when the session
+        locks (and is preserved on the way out); a CLOSED transition stamps `closed_at`.
+        Every transition also refreshes the heartbeat."""
+        closed_at = _utc_now() if transition.to_state == CLOSED_STATE else None
+        with self._translated():
+            with self._immediate() as conn:
+                cursor = conn.execute(
+                    "UPDATE sessions SET fsm_state = ?, "
+                    "drift_reason = CASE WHEN ? = 'DRIFT_LOCKED' THEN ? ELSE drift_reason END, "
+                    "heartbeat_at = ?, closed_at = COALESCE(?, closed_at) "
+                    "WHERE session_id = ? AND closed_at IS NULL",
+                    (
+                        transition.to_state,
+                        transition.to_state,
+                        transition.reason,
+                        _utc_now(),
+                        closed_at,
+                        session_id,
+                    ),
+                )
+        if cursor.rowcount == 0:
+            raise KeyError(f"Unknown or already closed session id '{session_id}'.")
+
+    def record_verification(self, session_id: str, verification: VerificationRecord) -> None:
+        """A verification outcome is audited elsewhere; here it only refreshes the heartbeat."""
+        if verification.outcome not in VERIFICATION_OUTCOMES:
+            raise ValueError(f"Unknown verification outcome '{verification.outcome}'.")
+        if not self._touch_heartbeat_row(session_id):
+            raise KeyError(f"Unknown or already closed session id '{session_id}'.")
+
+    def get_session(self, session_id: str) -> SessionRecord | None:
+        with self._translated():
+            row = self._require_conn().execute(
+                "SELECT session_id, server_name, profile_name, fsm_state, drift_reason, "
+                "started_at, closed_at FROM sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return SessionRecord(
+            session_id=row[0],
+            server=row[1],
+            profile=row[2],
+            mode="",  # the launch mode lives in the audit stream, not in state.db
+            opened_at=row[5],
+            state=row[3],
+            integrity_verified=row[3] == READY_STATE,
+            drift_reason=row[4],
+        )
+
+    def latest_session(self, server: str) -> SessionRecord | None:
+        with self._translated():
+            row = self._require_conn().execute(
+                "SELECT session_id FROM sessions WHERE server_name = ? "
+                "ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                (server,),
+            ).fetchone()
+        return None if row is None else self.get_session(row[0])
+
+    # -- sessions (maintenance) ----------------------------------------------------
+
+    def _touch_heartbeat_row(self, session_id: str) -> bool:
+        with self._translated():
+            with self._immediate() as conn:
+                cursor = conn.execute(
+                    "UPDATE sessions SET heartbeat_at = ? WHERE session_id = ? AND closed_at IS NULL",
+                    (_utc_now(), session_id),
+                )
+        return cursor.rowcount > 0
+
+    def touch_heartbeat(self, session_id: str) -> bool:
+        """Refresh `heartbeat_at` while the session is still open; False once it is closed."""
+        return self._touch_heartbeat_row(session_id)
+
+    def list_sessions(self) -> list[dict[str, Any]]:
+        with self._translated():
+            rows = self._require_conn().execute(
+                "SELECT session_id, server_name, workspace_path, profile_name, fsm_state, "
+                "drift_reason, pid, started_at, heartbeat_at, closed_at "
+                "FROM sessions ORDER BY started_at, rowid"
+            ).fetchall()
+        names = ("session_id", "server_name", "workspace_path", "profile_name", "fsm_state",
+                 "drift_reason", "pid", "started_at", "heartbeat_at", "closed_at")
+        return [dict(zip(names, row)) for row in rows]
+
+    # -- approvals ------------------------------------------------------------------
+
+    def record_approval(
+        self,
+        approval_id: str,
+        *,
+        session_id: str,
+        server_name: str,
+        tool_name: str,
+        l3_tool_hash: str,
+        args_jcs_sha256: str,
+        args_preview_redacted: str,
+        created_at: str,
+        expires_at: str,
+        exec_id: str | None = None,
+    ) -> None:
+        """Insert a PENDING approval; with `exec_id`, the ledger's PREPARED record is
+        created in the same transaction, as SPEC-v0.2 §6.1 requires."""
+        with self._translated():
+            with self._immediate() as conn:
+                conn.execute(
+                    "INSERT INTO approvals (approval_id, session_id, server_name, tool_name, "
+                    "l3_tool_hash, args_jcs_sha256, args_preview_redacted, status, created_at, "
+                    "expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)",
+                    (
+                        approval_id, session_id, server_name, tool_name, l3_tool_hash,
+                        args_jcs_sha256, args_preview_redacted, created_at, expires_at,
+                    ),
+                )
+                if exec_id is not None:
+                    conn.execute(
+                        "INSERT INTO tool_executions (exec_id, session_id, approval_id, "
+                        "server_name, tool_name, args_jcs_sha256, state) "
+                        "VALUES (?, ?, ?, ?, ?, ?, 'PREPARED')",
+                        (exec_id, session_id, approval_id, server_name, tool_name, args_jcs_sha256),
+                    )
+
+    def decide_approval(
+        self,
+        approval_id: str,
+        *,
+        status: str,
+        decided_by: str,
+        decision_reason: str | None = None,
+        decided_at: str | None = None,
+    ) -> bool:
+        """CAS `PENDING -> status`; False when the approval is gone or no longer pending."""
+        if status not in PENDING_DECISIONS:
+            raise ValueError(f"A pending approval cannot be decided into '{status}'.")
+        moment = decided_at or _utc_now()
+        with self._translated():
+            with self._immediate() as conn:
+                cursor = conn.execute(
+                    "UPDATE approvals SET status = ?, decided_at = ?, decided_by = ?, "
+                    "decision_reason = ? WHERE approval_id = ? AND status = 'PENDING'",
+                    (status, moment, decided_by, decision_reason, approval_id),
+                )
+        return cursor.rowcount > 0
+
+    def consume_approval(self, approval_id: str, *, consumed_at: str | None = None) -> bool:
+        """CAS `APPROVED -> CONSUMED`; False when it was never approved or already consumed."""
+        moment = consumed_at or _utc_now()
+        with self._translated():
+            with self._immediate() as conn:
+                cursor = conn.execute(
+                    "UPDATE approvals SET status = 'CONSUMED', decided_at = ?, "
+                    "decided_by = 'runtime', decision_reason = 'dispatched' "
+                    "WHERE approval_id = ? AND status = 'APPROVED'",
+                    (moment, approval_id),
+                )
+        return cursor.rowcount > 0
+
+    def cancel_session_approvals(
+        self,
+        session_id: str,
+        *,
+        decision_reason: str,
+        decided_by: str = "runtime",
+        decided_at: str | None = None,
+    ) -> int:
+        """Cancel every PENDING and not-yet-dispatched APPROVED approval of one session."""
+        moment = decided_at or _utc_now()
+        with self._translated():
+            with self._immediate() as conn:
+                cursor = conn.execute(
+                    "UPDATE approvals SET status = 'CANCELLED', decided_at = ?, decided_by = ?, "
+                    "decision_reason = ? WHERE session_id = ? AND status IN ('PENDING', 'APPROVED')",
+                    (moment, decided_by, decision_reason, session_id),
+                )
+        return cursor.rowcount
+
+    def expire_overdue_approvals(
+        self,
+        *,
+        now: str | None = None,
+        decided_by: str = "watchdog",
+        decision_reason: str = "watchdog_timeout",
+    ) -> int:
+        """Expire every still-PENDING approval whose `expires_at` has passed."""
+        moment = now or _utc_now()
+        with self._translated():
+            with self._immediate() as conn:
+                cursor = conn.execute(
+                    "UPDATE approvals SET status = 'EXPIRED', decided_at = ?, decided_by = ?, "
+                    "decision_reason = ? WHERE status = 'PENDING' AND expires_at < ?",
+                    (moment, decided_by, decision_reason, moment),
+                )
+        return cursor.rowcount
+
+    def get_approval(self, approval_id: str) -> dict[str, Any] | None:
+        return self._fetch_one("approvals", "approval_id", approval_id)
+
+    def list_approvals(self, *, statuses: Sequence[str] = (), only_unexpired: bool = False) -> list[dict[str, Any]]:
+        query = "SELECT * FROM approvals"
+        conditions: list[str] = []
+        parameters: list[Any] = []
+        if statuses:
+            marks = ", ".join("?" for _ in statuses)
+            conditions.append(f"status IN ({marks})")
+            parameters.extend(statuses)
+        if only_unexpired:
+            conditions.append("expires_at >= ?")
+            parameters.append(_utc_now())
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
+        query += " ORDER BY created_at, rowid"
+        with self._translated():
+            rows = self._require_conn().execute(query, parameters).fetchall()
+        return [self._approval_row(row) for row in rows]
+
+    @staticmethod
+    def _approval_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "approval_id": row[0], "session_id": row[1], "server_name": row[2],
+            "tool_name": row[3], "l3_tool_hash": row[4], "args_jcs_sha256": row[5],
+            "args_preview_redacted": row[6], "status": row[7], "created_at": row[8],
+            "expires_at": row[9], "decided_at": row[10], "decided_by": row[11],
+            "decision_reason": row[12],
+        }
+
+    # -- executions -----------------------------------------------------------------
+
+    def record_execution(
+        self,
+        exec_id: str,
+        *,
+        session_id: str,
+        server_name: str,
+        tool_name: str,
+        args_jcs_sha256: str,
+        approval_id: str | None = None,
+    ) -> None:
+        """Insert a PREPARED record before anything has been sent upstream."""
+        with self._translated():
+            with self._immediate() as conn:
+                conn.execute(
+                    "INSERT INTO tool_executions (exec_id, session_id, approval_id, server_name, "
+                    "tool_name, args_jcs_sha256, state) VALUES (?, ?, ?, ?, ?, ?, 'PREPARED')",
+                    (exec_id, session_id, approval_id, server_name, tool_name, args_jcs_sha256),
+                )
+
+    def record_direct_dispatch(
+        self,
+        exec_id: str,
+        *,
+        session_id: str,
+        server_name: str,
+        tool_name: str,
+        args_jcs_sha256: str,
+        dispatched_at: str | None = None,
+    ) -> None:
+        """Insert a DISPATCHED record for a call that carries no approval (ALLOW flow)."""
+        moment = dispatched_at or _utc_now()
+        with self._translated():
+            with self._immediate() as conn:
+                conn.execute(
+                    "INSERT INTO tool_executions (exec_id, session_id, approval_id, server_name, "
+                    "tool_name, args_jcs_sha256, state, dispatched_at) "
+                    "VALUES (?, ?, NULL, ?, ?, ?, 'DISPATCHED', ?)",
+                    (exec_id, session_id, server_name, tool_name, args_jcs_sha256, moment),
+                )
+
+    def mark_dispatched(self, exec_id: str, *, dispatched_at: str | None = None) -> bool:
+        """CAS `PREPARED -> DISPATCHED`; False when the record is missing or not prepared."""
+        moment = dispatched_at or _utc_now()
+        with self._translated():
+            with self._immediate() as conn:
+                cursor = conn.execute(
+                    "UPDATE tool_executions SET state = 'DISPATCHED', dispatched_at = ? "
+                    "WHERE exec_id = ? AND state = 'PREPARED'",
+                    (moment, exec_id),
+                )
+        return cursor.rowcount > 0
+
+    def finish_execution(
+        self,
+        exec_id: str,
+        *,
+        state: str,
+        error_code: int | None = None,
+        finished_at: str | None = None,
+    ) -> bool:
+        """CAS `DISPATCHED -> COMPLETED | FAILED` once the upstream has answered."""
+        if state not in ("COMPLETED", "FAILED"):
+            raise ValueError(f"An execution cannot be finished into '{state}'.")
+        moment = finished_at or _utc_now()
+        with self._translated():
+            with self._immediate() as conn:
+                cursor = conn.execute(
+                    "UPDATE tool_executions SET state = ?, error_code = ?, finished_at = ? "
+                    "WHERE exec_id = ? AND state = 'DISPATCHED'",
+                    (state, error_code, moment, exec_id),
+                )
+        return cursor.rowcount > 0
+
+    def fail_prepared_execution(
+        self, exec_id: str, *, error_code: int | None = None, finished_at: str | None = None
+    ) -> bool:
+        """CAS `PREPARED -> FAILED`: the approval was refused, so nothing was dispatched."""
+        moment = finished_at or _utc_now()
+        with self._translated():
+            with self._immediate() as conn:
+                cursor = conn.execute(
+                    "UPDATE tool_executions SET state = 'FAILED', error_code = ?, finished_at = ? "
+                    "WHERE exec_id = ? AND state = 'PREPARED'",
+                    (error_code, moment, exec_id),
+                )
+        return cursor.rowcount > 0
+
+    def resolve_execution(self, exec_id: str, *, note: str, resolved_at: str | None = None) -> bool:
+        """CAS `UNKNOWN -> RESOLVED` with the human's verification note; False otherwise."""
+        if not note.strip():
+            raise ValueError("A resolution note is required and must not be blank.")
+        moment = resolved_at or _utc_now()
+        with self._translated():
+            with self._immediate() as conn:
+                cursor = conn.execute(
+                    "UPDATE tool_executions SET state = 'RESOLVED', resolution_note = ?, "
+                    "finished_at = COALESCE(finished_at, ?) "
+                    "WHERE exec_id = ? AND state = 'UNKNOWN'",
+                    (note, moment, exec_id),
+                )
+        return cursor.rowcount > 0
+
+    def get_execution(self, exec_id: str) -> dict[str, Any] | None:
+        return self._fetch_one("tool_executions", "exec_id", exec_id)
+
+    def list_executions(self, *, states: Sequence[str] = ()) -> list[dict[str, Any]]:
+        query = "SELECT * FROM tool_executions"
+        parameters: list[Any] = []
+        if states:
+            marks = ", ".join("?" for _ in states)
+            query += f" WHERE state IN ({marks})"
+            parameters.extend(states)
+        query += " ORDER BY rowid"
+        with self._translated():
+            rows = self._require_conn().execute(query, parameters).fetchall()
+        return [self._execution_row(row) for row in rows]
+
+    @staticmethod
+    def _execution_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "exec_id": row[0], "session_id": row[1], "approval_id": row[2],
+            "server_name": row[3], "tool_name": row[4], "args_jcs_sha256": row[5],
+            "state": row[6], "dispatched_at": row[7], "finished_at": row[8],
+            "error_code": row[9], "resolution_note": row[10],
+        }
+
+    def unknown_blockers(self, server_name: str, tool_name: str, args_jcs_sha256: str) -> list[dict[str, Any]]:
+        """Unresolved UNKNOWN records for this exact call, across every session."""
+        with self._translated():
+            rows = self._require_conn().execute(
+                "SELECT * FROM tool_executions WHERE server_name = ? AND tool_name = ? "
+                "AND args_jcs_sha256 = ? AND state = 'UNKNOWN' ORDER BY rowid",
+                (server_name, tool_name, args_jcs_sha256),
+            ).fetchall()
+        return [self._execution_row(row) for row in rows]
+
+    def _fetch_one(self, table: str, key_column: str, key: str) -> dict[str, Any] | None:
+        if table not in _OUR_TABLES or key_column not in _EXPECTED_COLUMNS[table]:
+            raise ValueError(f"Unknown record table '{table}.{key_column}'.")
+        row = self._require_conn().execute(
+            f"SELECT * FROM {table} WHERE {key_column} = ?", (key,)
+        ).fetchone()
+        if row is None:
+            return None
+        return self._approval_row(row) if table == "approvals" else self._execution_row(row)
+
+    # -- crash sweep and retention ---------------------------------------------------
+
+    def sweep(self, *, now: str | None = None) -> list[str]:
+        """Close sessions of dead processes, turn their DISPATCHED records into UNKNOWN,
+        and drop terminal records older than the retention window.
+
+        Returns the exec_ids that became UNKNOWN in this sweep. A record whose session
+        still runs (or whose liveness cannot be determined) is never touched.
+        """
+        moment = now or _utc_now()
+        swept: list[str] = []
+        with self._translated():
+            with self._immediate() as conn:
+                dead = [
+                    session_id
+                    for session_id, pid in conn.execute(
+                        "SELECT session_id, pid FROM sessions WHERE closed_at IS NULL"
+                    ).fetchall()
+                    if not _pid_alive(pid)
+                ]
+                for session_id in dead:
+                    conn.execute(
+                        "UPDATE sessions SET fsm_state = 'CLOSED', closed_at = ?, heartbeat_at = ? "
+                        "WHERE session_id = ? AND closed_at IS NULL",
+                        (moment, moment, session_id),
+                    )
+                candidates = conn.execute(
+                    "SELECT e.exec_id FROM tool_executions e JOIN sessions s USING (session_id) "
+                    "WHERE e.state = 'DISPATCHED' AND s.closed_at IS NOT NULL"
+                ).fetchall()
+                for (exec_id,) in candidates:
+                    cursor = conn.execute(
+                        "UPDATE tool_executions SET state = 'UNKNOWN' "
+                        "WHERE exec_id = ? AND state = 'DISPATCHED'",
+                        (exec_id,),
+                    )
+                    if cursor.rowcount > 0:
+                        swept.append(exec_id)
+                cutoff = _format_timestamp(_parse_timestamp(moment) - timedelta(days=EXECUTION_RETENTION_DAYS))
+                conn.execute(
+                    "DELETE FROM tool_executions WHERE state IN (?, ?, ?) "
+                    "AND finished_at IS NOT NULL AND finished_at < ?",
+                    (*TERMINAL_EXECUTION_STATES, cutoff),
+                )
+        return swept

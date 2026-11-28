@@ -22,7 +22,14 @@ from drongo.storage.redact import (
     reset_secret_values,
     scrub_text,
 )
+from drongo.storage.sqlite_state import (
+    HEARTBEAT_INTERVAL_S,
+    STATE_DB_FILENAME,
+    SQLiteWALStateStore,
+    StateStoreError,
+)
 from drongo.storage.state import (
+    ApprovalLedger,
     CLOSED_STATE,
     DRIFT_LOCKED_STATE,
     INITIAL_STATE,
@@ -35,6 +42,7 @@ from drongo.storage.state import (
 )
 
 __all__ = [
+    "ApprovalLedger",
     "AuditSink",
     "CLOSED_STATE",
     "DRIFT_LOCKED_STATE",
@@ -43,10 +51,14 @@ __all__ = [
     "OUTCOME_ALLOWED",
     "OUTCOME_DENIED",
     "OUTCOME_INFO",
+    "HEARTBEAT_INTERVAL_S",
     "REDACTED",
     "READY_STATE",
     "SessionRecord",
+    "SQLiteWALStateStore",
+    "STATE_DB_FILENAME",
     "StateStore",
+    "StateStoreError",
     "StateTransition",
     "VerificationRecord",
     "is_sensitive_key",

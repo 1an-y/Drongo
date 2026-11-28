@@ -10,18 +10,21 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from drongo import __version__
+from drongo.cli.approve_cmd import run_approve_decision, run_approve_list, run_approve_watch
 from drongo.cli.audit import run_audit
 from drongo.cli.import_cmd import run_import
 from drongo.cli.lock import run_lock
 from drongo.cli.plan import run_plan
 from drongo.cli.probe import ProbeFailureError
 from drongo.cli.servers import run_trust_server
+from drongo.cli.state_cmd import run_state_list, run_state_resolve
 from drongo.cli.sync_cmd import SyncOptions, run_sync
 from drongo.cli.tokens import run_tokens
 from drongo.cli.verify import run_verify
 from drongo.cli.wrap import run_wrap
 from drongo.config import (
     EXIT_CONFIG_ERROR,
+    EXIT_CONFLICT,
     EXIT_OK,
     EXIT_PROBE_TIMEOUT,
     ConfigError,
@@ -33,7 +36,7 @@ from drongo.config import (
 )
 from drongo.integrity import IntegrityError
 from drongo.process import ProcessTimeoutError
-from drongo.storage import scrub_text
+from drongo.storage import StateStoreError, scrub_text
 from drongo.sync.errors import SyncError
 
 #: Not in the per-command contract: an uncaught exception is a bug, and Ctrl-C is 128 + SIGINT.
@@ -200,6 +203,42 @@ def build_parser() -> argparse.ArgumentParser:
         help="Show only denied or blocked events.",
     )
 
+    approve_parser = subparsers.add_parser(
+        "approve",
+        help="Review and decide the one-shot approval queue (SPEC-v0.2 §5).",
+    )
+    approve_sub = approve_parser.add_subparsers(dest="approve_command", required=True)
+    approve_list_parser = approve_sub.add_parser(
+        "list",
+        help="List the still-pending approvals with their masked argument previews.",
+    )
+    approve_list_parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Print one JSON array instead of text.",
+    )
+    approve_allow_parser = approve_sub.add_parser(
+        "allow",
+        help="Approve a pending call; the proxy forwards it on its next poll.",
+    )
+    approve_allow_parser.add_argument("approval_id", metavar="APPROVAL_ID")
+    approve_allow_parser.add_argument(
+        "--reason", default=None, metavar="TEXT", help="Why it was approved (max 1000 characters)."
+    )
+    approve_deny_parser = approve_sub.add_parser(
+        "deny",
+        help="Refuse a pending call; the client gets -32006.",
+    )
+    approve_deny_parser.add_argument("approval_id", metavar="APPROVAL_ID")
+    approve_deny_parser.add_argument(
+        "--reason", default=None, metavar="TEXT", help="Why it was refused (max 1000 characters)."
+    )
+    approve_sub.add_parser(
+        "watch",
+        help="Interactive terminal over the queue: answer new approvals with y / n / q.",
+    )
+
     sync_parser = subparsers.add_parser(
         "sync",
         help="Write the managed entries into the client files, or recover / roll back a sync.",
@@ -265,6 +304,40 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="ID",
         help="With --rollback: the committed transaction to roll back (default: the latest).",
+    )
+
+    state_parser = subparsers.add_parser(
+        "state",
+        help="Review the authoritative state ledger: crashed dispatches and their resolution.",
+    )
+    state_sub = state_parser.add_subparsers(dest="state_command", required=True)
+    state_list_parser = state_sub.add_parser(
+        "list",
+        help="Run the crash sweep, then show sessions and execution records.",
+    )
+    state_list_parser.add_argument(
+        "--unknown-only",
+        dest="unknown_only",
+        action="store_true",
+        help="Show only the UNKNOWN records a human still has to resolve.",
+    )
+    state_list_parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Print one JSON document instead of text.",
+    )
+    state_resolve_parser = state_sub.add_parser(
+        "resolve",
+        help="Record what actually happened to an UNKNOWN execution and unblock the call.",
+    )
+    state_resolve_parser.add_argument("exec_id", metavar="EXEC_ID", help="The UNKNOWN record to resolve.")
+    state_resolve_parser.add_argument(
+        "--note",
+        default=None,
+        metavar="TEXT",
+        help="What the external system actually did (required, non-blank, max 1000 characters; "
+        "a missing or blank note is a usage error).",
     )
 
     subparsers.add_parser(
@@ -356,6 +429,27 @@ def run_cli(
                 ),
             )
 
+        if args.command == "state":
+            if args.state_command == "list":
+                return run_state_list(
+                    state_dir=state_dir,
+                    unknown_only=bool(args.unknown_only),
+                    as_json=bool(args.as_json),
+                )
+            return run_state_resolve(state_dir=state_dir, exec_id=args.exec_id, note=args.note)
+
+        if args.command == "approve":
+            if args.approve_command == "list":
+                return run_approve_list(state_dir=state_dir, as_json=bool(args.as_json))
+            if args.approve_command == "watch":
+                return run_approve_watch(state_dir=state_dir)
+            return run_approve_decision(
+                state_dir=state_dir,
+                approval_id=args.approval_id,
+                decision="APPROVED" if args.approve_command == "allow" else "DENIED",
+                reason=args.reason,
+            )
+
         if args.command == "trust":
             if args.trust_target == "workspace":
                 config = load_config(drongo_home / "drongo.yaml", env=env)
@@ -433,6 +527,10 @@ def run_cli(
         return _fail(exc, exc.exit_code)
     except SyncError as exc:
         return _fail(exc, exc.exit_code)
+    except StateStoreError as exc:
+        # state.db refuses to work: `wrap` fails like a broken configuration, the ledger
+        # commands report it as a blocked ledger (SPEC-v0.2 §2, §4.5).
+        return _fail(exc, EXIT_CONFLICT if args.command in {"state", "approve"} else EXIT_CONFIG_ERROR)
     except (ProbeFailureError, ProcessTimeoutError) as exc:
         return _fail(exc, EXIT_PROBE_TIMEOUT)
     except OSError as exc:

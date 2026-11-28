@@ -128,6 +128,33 @@ class StdioProtocolBridge:
             # take the session down.
             write_diagnostic(f"Deferred interception failed: {exc!r}", stderr=self._stderr)
 
+    async def forward_client_message(self, msg: JsonRpcMessage) -> None:
+        """Forward a client request the interceptor approved later (SPEC-v0.2 §5).
+
+        The same ID translation and failure handling the pump applies to a call it
+        forwards immediately -- an approved tools/call must not bypass the registry."""
+        if msg.kind is not MessageKind.REQUEST:
+            await self.upstream_writer.write_message(msg.raw)
+            return
+        try:
+            outbound, entry = self.registry.translate_client_request(msg)
+        except InvalidJsonRpcError as exc:
+            await self.client_writer.write_message(
+                make_error_response(msg.id, exc.code, str(exc))
+            )
+            return
+        try:
+            await self.upstream_writer.write_message(outbound)
+        except Exception as exc:
+            self.registry.drop_client_request(entry.upstream_id)
+            await self.client_writer.write_message(
+                make_error_response(
+                    entry.client_id,
+                    JSONRPC_INTERNAL_ERROR,
+                    f"Failed writing to upstream: {exc}",
+                )
+            )
+
     def _notify_blocked(self, msg: JsonRpcMessage, decision: MethodPolicyDecision) -> None:
         if self._interceptor is not None:
             self._interceptor.on_blocked_message(msg, decision)

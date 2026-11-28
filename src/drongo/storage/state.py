@@ -94,6 +94,68 @@ class StateStore(ABC):
         """Return the most recently opened session of a server, or None."""
 
 
+class ApprovalLedger(ABC):
+    """The CAS lifecycle of one-shot approvals and their prepared executions
+    (SPEC-v0.2 §5). A capability interface: only a CAS-capable store (state.db)
+    implements it, so the approval flow can fail closed when none is available."""
+
+    @abstractmethod
+    def record_approval(
+        self,
+        approval_id: str,
+        *,
+        session_id: str,
+        server_name: str,
+        tool_name: str,
+        l3_tool_hash: str,
+        args_jcs_sha256: str,
+        args_preview_redacted: str,
+        created_at: str,
+        expires_at: str,
+        exec_id: str | None = None,
+    ) -> None:
+        """Insert a PENDING approval; with `exec_id`, the ledger's PREPARED record is
+        created in the same transaction."""
+
+    @abstractmethod
+    def decide_approval(
+        self,
+        approval_id: str,
+        *,
+        status: str,
+        decided_by: str,
+        decision_reason: str | None = None,
+        decided_at: str | None = None,
+    ) -> bool:
+        """CAS `PENDING -> status` ({APPROVED, DENIED, EXPIRED, CANCELLED}); False when
+        the approval is gone or no longer pending."""
+
+    @abstractmethod
+    def consume_approval(self, approval_id: str, *, consumed_at: str | None = None) -> bool:
+        """CAS `APPROVED -> CONSUMED`; False when it was never approved or already used."""
+
+    @abstractmethod
+    def cancel_session_approvals(
+        self,
+        session_id: str,
+        *,
+        decision_reason: str,
+        decided_by: str = "runtime",
+        decided_at: str | None = None,
+    ) -> int:
+        """Cancel every PENDING and not-yet-dispatched APPROVED approval of one session."""
+
+    @abstractmethod
+    def get_approval(self, approval_id: str) -> dict[str, Any] | None:
+        """The full approval row, or None."""
+
+    @abstractmethod
+    def fail_prepared_execution(
+        self, exec_id: str, *, error_code: int | None = None, finished_at: str | None = None
+    ) -> bool:
+        """CAS `PREPARED -> FAILED` for an approval that was refused."""
+
+
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 

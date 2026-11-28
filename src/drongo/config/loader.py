@@ -38,6 +38,9 @@ SUPPORTED_CLIENT_ADAPTERS = frozenset({"codex-toml", "claude-code", "vscode-mcp-
 SUPPORTED_CLIENT_PLATFORMS = frozenset({"darwin", "linux"})
 SUPPORTED_VSCODE_ROOT_KEYS = frozenset({"servers", "mcpServers"})
 
+#: Watchdog default for one-shot approvals (SPEC-v0.2 §3.1, §5.4).
+DEFAULT_APPROVAL_TIMEOUT_MS = 60000
+
 _SECRET_REF_RE = re.compile(r"^env:[A-Za-z_][A-Za-z0-9_]*$")
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -207,7 +210,8 @@ def _parse_defaults(
             "audit_log",
         }
     )
-    _reject_unknown_keys(defaults_map, required, field_name="defaults")
+    allowed = required | {"approval_timeout_ms"}
+    _reject_unknown_keys(defaults_map, allowed, field_name="defaults")
     _require_keys(defaults_map, required, field_name="defaults")
 
     profile = _require_non_empty_str(defaults_map["profile"], field_name="defaults.profile")
@@ -232,6 +236,11 @@ def _parse_defaults(
     probe_timeout_ms = _require_positive_int(
         defaults_map["probe_timeout_ms"], field_name="defaults.probe_timeout_ms"
     )
+    # Optional since M09 (SPEC-v0.2 §3.1): omitted keeps the frozen default.
+    approval_timeout_ms = _require_positive_int(
+        defaults_map.get("approval_timeout_ms", DEFAULT_APPROVAL_TIMEOUT_MS),
+        field_name="defaults.approval_timeout_ms",
+    )
     audit_log_raw = _require_non_empty_str(
         defaults_map["audit_log"], field_name="defaults.audit_log"
     )
@@ -247,6 +256,7 @@ def _parse_defaults(
         on_drift=on_drift,
         on_list_changed=on_list_changed,
         probe_timeout_ms=probe_timeout_ms,
+        approval_timeout_ms=approval_timeout_ms,
         audit_log_raw=audit_log_raw,
         audit_log=Path(audit_log_expanded),
     )
@@ -389,6 +399,16 @@ def _parse_server(name: str, raw_server: Any) -> ServerConfig:
     )
 
 
+def _require_tool_patterns(value: Any, *, field_name: str) -> tuple[str, ...]:
+    patterns = _require_str_list(value, field_name=field_name)
+    for idx, pattern in enumerate(patterns):
+        try:
+            validate_pattern(pattern)
+        except ValueError as exc:
+            raise ConfigError(f"Invalid pattern in '{field_name}[{idx}]': {exc}") from exc
+    return patterns
+
+
 def _parse_profile(
     name: str,
     raw_profile: Any,
@@ -399,7 +419,7 @@ def _parse_profile(
         raise ConfigError(f"Invalid profile name: {name!r}")
     field = f"profiles.{name}"
     pmap = _require_mapping(raw_profile, field_name=field)
-    allowed = frozenset({"description", "servers", "allow", "deny"})
+    allowed = frozenset({"description", "servers", "allow", "deny", "require_approval"})
     required = frozenset({"servers", "allow", "deny"})
     _reject_unknown_keys(pmap, allowed, field_name=field)
     _require_keys(pmap, required, field_name=field)
@@ -415,31 +435,23 @@ def _parse_profile(
                 f"Profile '{name}' references undefined server '{srv}'."
             )
 
-    allow = _require_str_list(pmap["allow"], field_name=f"{field}.allow")
-    for idx, pattern in enumerate(allow):
-        try:
-            validate_pattern(pattern)
-        except ValueError as exc:
-            raise ConfigError(f"Invalid pattern in '{field}.allow[{idx}]': {exc}") from exc
+    allow = _require_tool_patterns(pmap["allow"], field_name=f"{field}.allow")
 
-    deny = _require_str_list(pmap["deny"], field_name=f"{field}.deny")
+    deny = _require_tool_patterns(pmap["deny"], field_name=f"{field}.deny")
     if name == "default" and "*" in deny:
         raise ConfigError(
             "The 'default' profile must not contain wildcard '*' in 'deny' "
             "(built-in default-deny handles unmatched tools)."
         )
-    for idx, pattern in enumerate(deny):
-        try:
-            validate_pattern(pattern)
-        except ValueError as exc:
-            raise ConfigError(f"Invalid pattern in '{field}.deny[{idx}]': {exc}") from exc
-
     return ProfileConfig(
         name=name,
         description=description,
         servers=servers,
         allow=allow,
         deny=deny,
+        require_approval=_require_tool_patterns(
+            pmap.get("require_approval", []), field_name=f"{field}.require_approval"
+        ),
     )
 
 
@@ -602,7 +614,7 @@ def load_workspace_config(path: Path) -> WorkspaceConfig:
             f"Workspace config '{path}' must not contain 'allow' field."
         )
 
-    allowed = frozenset({"schema_version", "profile", "extra_deny"})
+    allowed = frozenset({"schema_version", "profile", "extra_deny", "extra_require_approval"})
     _reject_unknown_keys(root, allowed, field_name=str(path))
     _require_keys(root, frozenset({"schema_version"}), field_name=str(path))
 
@@ -616,16 +628,12 @@ def load_workspace_config(path: Path) -> WorkspaceConfig:
     if "profile" in root and root["profile"] is not None:
         profile = _require_non_empty_str(root["profile"], field_name="profile")
 
-    extra_deny = _require_str_list(root.get("extra_deny", []), field_name="extra_deny")
-    for idx, pattern in enumerate(extra_deny):
-        try:
-            validate_pattern(pattern)
-        except ValueError as exc:
-            raise ConfigError(f"Invalid pattern in 'extra_deny[{idx}]': {exc}") from exc
-
     return WorkspaceConfig(
         path=path,
         schema_version=schema_version,
         profile=profile,
-        extra_deny=extra_deny,
+        extra_deny=_require_tool_patterns(root.get("extra_deny", []), field_name="extra_deny"),
+        extra_require_approval=_require_tool_patterns(
+            root.get("extra_require_approval", []), field_name="extra_require_approval"
+        ),
     )

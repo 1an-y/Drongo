@@ -1,6 +1,8 @@
 # Drongo 确定性验收标准（Acceptance Tests — M00 Freeze）
 
 > 唯一事实来源：[`SPEC-v0.1.md`](SPEC-v0.1.md)（v0.1.1 冻结基线 §9）。所有验收项编号与 [`THREAT_MODEL.md`](THREAT_MODEL.md)、[`SECURITY_INVARIANTS.md`](SECURITY_INVARIANTS.md) 保持严格一一对应。
+>
+> `v0.2` 新增 15 项 Golden Tests（`GT-31` ~ `GT-45`，见 §2.6），唯一事实来源为 [`SPEC-v0.2.md`](SPEC-v0.2.md) §10。
 
 ## 1. 确定性测试替身规范（`tests/mock_mcp.py`）
 
@@ -17,6 +19,8 @@
 | **服务端反向请求注入** | 主动向客户端方向发送 `sampling/createMessage`、`elicitation/create`、`roots/list` | `GT-26` |
 | **协议版本切换** | 按配置返回白名单内版本或白名单外版本（如 `2026-07-28`） | `GT-30` |
 | **大帧与超限帧发送** | 发送合法大帧（`> 64 KB` 且 `<= 16 MB`）以及超限帧（`> 16 MB`） | `M02` 帧上限校验 |
+| **密钥与参数回显**（`v0.2`，`M09` 起） | 在 `tools/call` 结果的文本、嵌套对象与错误消息中，按指定形式（明文、标准与 URL-safe Base64、URL 编码）回显上游收到的环境变量与 `secrets` 值 | `GT-40`, `GT-43` |
+| **扣住 `tools/call` 响应**（`v0.2`，`M08` 起） | 挂起指定的 `tools/call` 不应答，直到控制目录出现 `release-call-<n>`；请求本身已记入 `--record-file` | `GT-35`, `GT-37`, `GT-38`, `GT-39`, `GT-44` |
 
 ## 2. 30 项 Golden Tests 详细验收契约（`GT-01` ~ `GT-30`）
 
@@ -75,6 +79,28 @@
 | **GT-28** | 回滚期间外部修改冲突 | `INV-16` / `T-10` | 崩溃停留在 `APPLYING` 后，用户外部手动编辑已写入的目标文件；随后执行 `drongo sync --recover` | 发现当前文件 SHA-256 既非 `before_sha256` 亦非 `after_sha256`，拒绝盲目覆盖并迁入 `RECOVERY_REQUIRED`，列出差异与备份路径 |
 | **GT-29** | 备份权限与异常脱敏 | `INV-17` / `T-11` | 执行状态写入、同步备份、审计记录及触发未捕获异常路径 | `DRONGO_STATE_DIR` 与 `backups/` 权限严格为 `0700`，备份/状态/审计文件严格为 `0600`，未捕获异常堆栈与日志无明文密钥 |
 
+### 2.6 `v0.2`：有状态治理与副作用控制（`GT-31` ~ `GT-45`）
+
+完整的前置条件、步骤与断言见 [`SPEC-v0.2.md`](SPEC-v0.2.md) §10；下表给出逐项对应关系与核心断言。
+
+| 编号 | 验收项 | 关联不变量 / 威胁 | 前置条件与步骤 | 核心断言 |
+| --- | --- | --- | --- | --- |
+| **GT-31** | 三态优先级 | `INV-19` / `T-12` | 同一 Profile 含彼此重叠的 `deny`、`require_approval`、`allow`，评估各类工具 | 按 `deny` → `require_approval` → `allow` → 默认 `DENY` 判定；`reason` 如实对应 |
+| **GT-32** | 工作区单调收紧 | `INV-19` / `T-12` | 用户与工作区 Profile 的 9 种三态组合，叠加 `extra_deny` 与 `extra_require_approval` | 恒取更严一侧；`extra_require_approval` 只收紧 `ALLOW`；不含审批规则时与 `v0.1` 判定相同 |
+| **GT-33** | `.drongo.yaml` 禁止借审批提权 | `INV-19`, `INV-03` / `T-03`, `T-12` | 未受信工作区声明更宽的 `profile` 与 `extra_require_approval: ["*"]`，并尝试 `allow`、工作区级 `require_approval` 与非法取值 | `DENY` 不被放宽、仅 `ALLOW` 被收紧；非法写法 Exit Code `3` |
+| **GT-34** | 权限与并发锁 | `INV-23` / `T-15` | 在 `umask 022` 下首开 `state.db` 并产生 WAL 活动；两进程并发 `approve allow` 同一单 | 目录 `0700`，主库与 `-wal` / `-shm` 均 `0600`；恰一个进程返回 `0` |
+| **GT-35** | 真实 `SIGKILL` 后滞留 `DISPATCHED` 自动转 `UNKNOWN` | `INV-21`, `INV-23` / `T-13` | 上游扣住 `tools/call` 响应，对已落盘 `DISPATCHED` 的 `wrap` 进程发 `SIGKILL`，再执行 `drongo state list` | 该记录转 `UNKNOWN` 并出现在列表；PID 存活的记录不被改写 |
+| **GT-36** | Schema 损坏 Fail-Closed | `INV-23` / `T-15` | 非数据库文件、缺 `schema_migrations`、迁移版本超限、缺列四种损坏库 | `state list` 返回 `5`、`wrap` 返回 `3`；原文件逐位不变，不回退内存 |
+| **GT-37** | Watchdog 超时默认拒绝 | `INV-20` / `T-12` | `approval_timeout_ms = 300`，对需审批工具发起调用且不审批，等待期间并发 `ping` 与 `tools/list` | `approval_timeout_ms + 1500ms` 内收到 `-32006`（`APPROVAL_TIMEOUT`）；上游零收到；`ping` 与 `tools/list` 正常 |
+| **GT-38** | 人工批准与超时 CAS 竞态零双放行 | `INV-20` / `T-12` | 在到期前后的随机时刻并发执行 `approve allow` 与到期的客户端；另以两终端同时 `allow` | 每轮恰一种结局：至多派发一次，或到期零派发；并发 `allow` 恰一个返回 `0` |
+| **GT-39** | 等待审批期间 `list_changed` 立即作废审批单 | `INV-20`, `INV-11` / `T-06`, `T-12` | 调用挂在 `PENDING` 时触发 `list_changed`（`reverify` 与 `strict`），随后人工 `allow` | 审批单 `CANCELLED`；客户端收 `-32007` 或 `-32002`；迟到的 `allow` 返回 `1`；上游零收到 |
+| **GT-40** | `args_jcs_sha256` 脱敏落库零明文 | `INV-20`, `INV-17` / `T-11` | 以含明文密钥、密码样键名与超长值的参数发起需审批调用 | `state.db` 全文件不含密钥值；哈希等于参数 RFC 8785 摘要；预览脱敏且不超过 512 字符；审计不含参数原值 |
+| **GT-41** | `UNKNOWN` 未解决前阻断同参重试 | `INV-21` / `T-13` | 留下一笔 `UNKNOWN` 后，以相同参数与不同参数各调用一次 | 同参返回 `-32010` 并给出 `exec_id`，上游计数不增；不同参数不受影响 |
+| **GT-42** | `state resolve` 后恢复放行 | `INV-21` / `T-13` | 承接 `GT-41`：`state resolve` 后再以相同参数调用；另试重复 `resolve` 与空 `--note` | 记录转 `RESOLVED`，同参调用恢复常规判定；重复 `resolve` 返回 `1`，空 `--note` 返回 `3` |
+| **GT-43** | 出口响应含注入 `secrets` 明文与 Base64 变体被精确替换 | `INV-22` / `T-14` | 上游把注入的 `secrets` 值以明文、标准与 URL-safe Base64、URL 编码回显在结果与错误消息的不同位置 | 全部替换为 `[REDACTED:SECRET:KEY_NAME]`；相似文本不被误改；审计含 `EGRESS_REDACTED` 且无密钥值 |
+| **GT-44** | 全流程并发与无任务泄漏 | `INV-20`, `INV-21` / `T-06`, `T-13` | 同一会话并发混合三类调用，穿插人工批准、超时、`list_changed` 与 `EOF` | 每笔调用恰一个终态；同一审批单至多派发一次；无残留任务、在途校验与孤儿进程 |
+| **GT-45** | `v0.1` 锁文件与配置无缝升级兼容 | `INV-18`, `INV-04` | 用不含 `v0.2` 字段的 `drongo.yaml`、`.drongo.yaml` 与 `drongo.lock` 运行 `verify --offline`、`tokens` 与 `wrap`；再加入 `require_approval` 重算 L1 | 均返回 `0` 且行为同 `v0.1`；既有状态目录中新建 `state.db` 不影响其他文件；`l1_launch_hash` 不变 |
+
 ## 3. 补充规格验收门禁（非 GT 编号硬约束）
 
 除 `GT-01` ~ `GT-30` 外，以下来自 [`SPEC-v0.1.md`](SPEC-v0.1.md) 的专项要求在对应里程碑同样作为必测项：
@@ -83,3 +109,9 @@
 2. **M02 传输帧极限**：单帧 `> 64 KB` 且 `<= 16 MB` 完整无截断转发；通用单帧 `> 16 MB` 与 `notifications/progress` / `notifications/message` `> 1 MB` 明确拒收；代理 `stdout` 零非 JSON-RPC 字节污染。
 3. **M03 探针信任门禁与 L2 四级输出**：未信任且未锁定的 Server 运行 `plan / lock / verify`（未传 `--trust-new`）必须中止并返回退出码 `6` 且警示“探测将执行该命令”；缺失 `drongo.lock` 时 `verify` 与 `tokens` 均返回退出码 `1`；新机器 `local-exec-pins.json` 为空时不做静默 TOFU；`max_pages = 100` 触发熔断；`drongo.lock`（确定性 JSON）与 CLI 如实输出四级 `guarantee`；`drongo tokens` 按 `math.ceil(len(jcs_bytes) / 4)` 输出 `Estimated Tool Definition Tokens` 与口径说明；未知工具扩展键产生 `static_warnings` 与 Heuristic Warning 标识。M03 边界裁决（`SPEC-v0.1.md` §4.4）的追加必测项：`probe_timeout_ms` 为单 Server 探测总预算，每一页都低于单请求预算的慢速多页累计超预算即熔断返回 `4`；本机无执行体指纹时 `verify` 输出 `UNVERIFIED` 并返回 `2` 且不写入任何记录；`--trust-new` 不覆盖不匹配的指纹；无凭据的 L2 声明（含 `environment_pinned`）`lock` 返回 `3`；`drongo.lock` 含 `tool_def_jcs_bytes` 且非 ASCII 全部转义。
 4. **M04 零工具存根模式与 `drongo hub` 占位**：已定义但不在 $S_{\text{eff}}$ 的 Server 启用零工具存根模式（零子进程启动、`tools/list` 返回 `[]`、`tools/call` 返 `-32003`）；`drongo hub` 返回明确未实现提示与 `v0.3` `drongod` 规划说明，退出码 `0`。M04 边界裁决（`SPEC-v0.1.md` §5.6）的追加必测项：校验超时按「锁定会话 → 回收上游进程组 → 应答等待方」的顺序执行；失败处理代码自身异常时等待方仍得到 `-32002`；`wrap` 收到 `SIGTERM` / `SIGINT` 时回收不随 `stdin` 关闭而退出的上游进程组；审计不记录工具调用参数，`--denied-only` 筛选 `outcome == DENIED`。
+
+以下来自 [`SPEC-v0.2.md`](SPEC-v0.2.md)：
+
+5. **M07 过渡期运行时行为**（§3.4）：运行时与 `tools/list` 只认 `ALLOW`；对 `REQUIRE_APPROVAL` 工具的调用返回 `-32003` 且上游零收到，`tools/list` 不列出该工具，审计 `POLICY_DENIED` 的 `reason` 如实为 `explicit_require_approval` 或 `extra_require_approval`。
+6. **M07–M11 静态边界**（§1）：`scripts/check_dependencies.py` 必须返回退出码 `0`；自 `M08` 起「`AuditSink` / `StateStore` 分离」检查同时覆盖 `sqlite_state.py`，且红线只增不减。
+7. **M11 发布门禁**（§9）：全部 `GT-01` ~ `GT-45` 在 Linux 与 macOS 的 Python 3.12 / 3.13 上全绿；`uv build` 与隔离 wheel 冒烟通过。

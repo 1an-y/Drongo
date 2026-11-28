@@ -13,17 +13,20 @@ JSONRPC_INTERNAL_ERROR = -32603
 
 
 class DrongoErrorCode(IntEnum):
-    """Frozen Drongo interception error codes (SPEC-v0.1.1 §5.5)."""
+    """Frozen Drongo interception error codes (SPEC-v0.1.1 §5.5, SPEC-v0.2 §8)."""
 
     LOCK_MISSING = -32001
     LOCK_DRIFT = -32002
     POLICY_DENIED = -32003
     UNKNOWN_TOOL = -32004
     UPSTREAM_TIMEOUT = -32005
-    RESERVED_V02 = -32006
+    # One wire code for both approval refusals; `data.reason` tells them apart.
+    APPROVAL_DENIED = -32006
+    APPROVAL_TIMEOUT = -32006
     SERVER_NOT_READY = -32007
     METHOD_NOT_ALLOWED = -32008
     UNSUPPORTED_PROTOCOL_VERSION = -32009
+    EXECUTION_STATE_UNKNOWN = -32010
 
 
 class ProtocolError(Exception):
@@ -140,6 +143,21 @@ def server_not_ready_error(
     data: Any = None,
 ) -> dict[str, Any]:
     return make_error_response(request_id, DrongoErrorCode.SERVER_NOT_READY, message, data=data)
+
+
+def approval_error(
+    request_id: int | str | None,
+    *,
+    reason: str,
+    approval_id: str,
+) -> dict[str, Any]:
+    """A -32006 refusal (human denial or watchdog timeout); `data.reason` tells which."""
+    return make_error_response(
+        request_id,
+        DrongoErrorCode.APPROVAL_DENIED,
+        "Tool invocation was not approved",
+        data={"reason": reason, "approval_id": approval_id},
+    )
 
 
 def method_not_allowed_error(

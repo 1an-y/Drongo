@@ -10,9 +10,13 @@ serves the live proxy (as the bridge's interceptor) and the no-upstream stub mod
 from __future__ import annotations
 
 import asyncio
+import json
 import math
+import time
+import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from drongo import __version__
@@ -22,11 +26,13 @@ from drongo.integrity import (
     build_l4_capabilities,
     collect_all_tools,
     diff_capabilities,
+    jcs_sha256,
     snapshot_tools,
 )
 from drongo.policy import DecisionAction, EffectivePolicy, evaluate_effective
 from drongo.protocol import (
     JSONRPC_INTERNAL_ERROR,
+    JSONRPC_INVALID_PARAMS,
     SUPPORTED_PROTOCOL_VERSIONS,
     Direction,
     DrongoErrorCode,
@@ -34,6 +40,7 @@ from drongo.protocol import (
     MessageKind,
     MethodAction,
     MethodPolicyDecision,
+    approval_error,
     evaluate_method_policy,
     is_supported_protocol_version,
     make_error_response,
@@ -45,10 +52,14 @@ from drongo.storage import (
     OUTCOME_ALLOWED,
     OUTCOME_DENIED,
     OUTCOME_INFO,
+    ApprovalLedger,
     AuditSink,
     StateStore,
     StateTransition,
     VerificationRecord,
+    redact,
+    register_secret_values,
+    scrub_text,
     utc_now_iso,
 )
 
@@ -56,19 +67,44 @@ from drongo.storage import (
 RequestUpstream = Callable[..., Awaitable[Mapping[str, Any]]]
 SendToClient = Callable[[Mapping[str, Any]], Awaitable[None]]
 ReclaimUpstream = Callable[[], Awaitable[None]]
+#: Forward a client request whose approval was granted (ID translation included).
+ForwardClient = Callable[[JsonRpcMessage], Awaitable[None]]
 
 LIST_CHANGED_MODES: frozenset[str] = frozenset({"strict", "reverify"})
 _DID_NOT_SETTLE = "verification did not settle cleanly"
+
+#: The approval waiter polls the ledger at this cadence (SPEC-v0.2 §5.4).
+APPROVAL_POLL_INTERVAL_S = 0.25
+#: `args_preview_redacted` cap and the marker a truncation ends with (SPEC-v0.2 §5.9).
+APPROVAL_PREVIEW_LIMIT = 512
+APPROVAL_TRUNCATION_SUFFIX = "…[truncated]"
 
 # Constant public error texts: they never reveal why a tool is unavailable beyond its code.
 _PUBLIC_MESSAGES: dict[DrongoErrorCode, str] = {
     DrongoErrorCode.POLICY_DENIED: "Tool invocation denied by effective policy",
     DrongoErrorCode.UNKNOWN_TOOL: "Tool not found in locked manifest",
     DrongoErrorCode.LOCK_MISSING: "Missing drongo.lock entry for target server",
+    DrongoErrorCode.APPROVAL_DENIED: "Tool invocation was not approved",
     DrongoErrorCode.LOCK_DRIFT: "Integrity lock drift detected",
     DrongoErrorCode.SERVER_NOT_READY: "Server runtime is not ready",
     DrongoErrorCode.UPSTREAM_TIMEOUT: "Integrity verification timed out",
 }
+
+
+def _iso_moment(moment: datetime) -> str:
+    """UTC ISO-8601 with microseconds, the ledger's timestamp format."""
+    return moment.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _args_preview(arguments: Mapping[str, Any]) -> str:
+    """The human-readable approval preview: keys and harmless values kept, sensitive keys
+    and known secret values masked, hard-capped at 512 characters (SPEC-v0.2 §5.9)."""
+    masked = redact(dict(arguments))
+    text = scrub_text(json.dumps(masked, ensure_ascii=True, sort_keys=True))
+    if len(text) <= APPROVAL_PREVIEW_LIMIT:
+        return text
+    keep = APPROVAL_PREVIEW_LIMIT - len(APPROVAL_TRUNCATION_SUFFIX)
+    return text[:keep] + APPROVAL_TRUNCATION_SUFFIX
 
 
 class VerificationError(Exception):
@@ -142,6 +178,7 @@ class RuntimeSession:
         probe_timeout_ms: int,
         audit: AuditSink,
         store: StateStore,
+        approval_timeout_ms: int = 60000,
         drift_details: Sequence[str] = (),
         send_to_client: SendToClient | None = None,
     ) -> None:
@@ -155,9 +192,13 @@ class RuntimeSession:
         self._lock_entry = lock_entry
         self._list_changed_mode = on_list_changed
         self._probe_timeout_ms = probe_timeout_ms
+        self._approval_timeout_ms = approval_timeout_ms
         self._audit_sink = audit
         self._store = store
         self._send = send_to_client
+        self._forward_client: ForwardClient | None = None
+        self._secrets: dict[str, str] = {}
+        self._generation = 0
         self._request_upstream: RequestUpstream | None = None
         self._reclaim_upstream: ReclaimUpstream | None = None
         self._verification: _Verification | None = None
@@ -250,11 +291,19 @@ class RuntimeSession:
         send_to_client: SendToClient | None,
         request_upstream: RequestUpstream | None = None,
         reclaim_upstream: ReclaimUpstream | None = None,
+        forward_client: ForwardClient | None = None,
     ) -> None:
         """Inject the transport and process capabilities owned by the CLI."""
         self._send = send_to_client
         self._request_upstream = request_upstream
         self._reclaim_upstream = reclaim_upstream
+        self._forward_client = forward_client
+
+    def set_secrets(self, secrets: Mapping[str, str]) -> None:
+        """Hold this upstream's resolved secret values in memory only, and register them
+        so they are masked in previews and audit text (SPEC-v0.2 §5.2, §7)."""
+        self._secrets = dict(secrets)
+        register_secret_values(self._secrets.values())
 
     # -- bridge interceptor hooks (synchronous at message-arrival time) ------
 
@@ -307,6 +356,7 @@ class RuntimeSession:
                 )
                 return
             self._transition(RuntimeState.REVERIFYING, "tools/list changed")
+            self._cancel_approvals("reverify")
             self._audit("LIST_CHANGED", action="reverify", mode="reverify")
             self._begin_verification("list_changed")
         elif self._state.is_verifying:
@@ -437,7 +487,7 @@ class RuntimeSession:
 
         # Policy first: a hidden tool is indistinguishable from a non-existent one.
         decision = evaluate_effective(self._effective_policy, self.server_name, tool_name)
-        if decision.action is not DecisionAction.ALLOW:
+        if decision.action is DecisionAction.DENY:
             return self._policy_denied(message, tool_name)
         # Then membership in the locked L3 manifest.
         if self._lock_entry is None or tool_name not in self._lock_entry.l3_tools:
@@ -445,11 +495,232 @@ class RuntimeSession:
                 message.id, message.method, "UNKNOWN_TOOL", DrongoErrorCode.UNKNOWN_TOOL,
                 "tool is not in the locked L3 manifest", tool=tool_name,
             )
+        if decision.action is DecisionAction.REQUIRE_APPROVAL:
+            # One-shot human approval; answered later, without blocking the session.
+            return self._approval_flow(message, tool_name)
 
         self._audit(
             "TOOL_CALL_ALLOWED", outcome=OUTCOME_ALLOWED, method=message.method, tool=tool_name
         )
         return None  # forward through the bridge (ID translation)
+
+    def _approval_flow(self, message: JsonRpcMessage, tool_name: str) -> Awaitable[None]:
+        """The deferred one-shot approval (SPEC-v0.2 §5): create the binding, wait for a
+        CAS decision or the watchdog, recheck the world, consume, forward."""
+        ledger = self._store if isinstance(self._store, ApprovalLedger) else None
+        if ledger is None:
+            return self._answer_locally(
+                message,
+                make_error_response(
+                    message.id, JSONRPC_INTERNAL_ERROR, "no approval ledger is available"
+                ),
+            )
+        return self._run_approval_flow(ledger, message, tool_name)
+
+    async def _answer_locally(self, message: JsonRpcMessage, payload: Mapping[str, Any]) -> None:
+        if self._send is not None:
+            await self._send(payload)
+
+    async def _run_approval_flow(
+        self, ledger: ApprovalLedger, message: JsonRpcMessage, tool_name: str
+    ) -> None:
+        params = message.params if isinstance(message.params, dict) else {}
+        arguments = params.get("arguments", {})
+        if not isinstance(arguments, dict):
+            await self._answer_locally(
+                message,
+                make_error_response(
+                    message.id, JSONRPC_INVALID_PARAMS, "tools/call arguments must be a JSON object"
+                ),
+            )
+            return
+        try:
+            args_jcs_sha256 = jcs_sha256(arguments)
+        except Exception:
+            await self._answer_locally(
+                message,
+                make_error_response(
+                    message.id, JSONRPC_INVALID_PARAMS, "tools/call arguments cannot be canonicalized"
+                ),
+            )
+            return
+
+        approval_id = uuid.uuid4().hex
+        exec_id = uuid.uuid4().hex
+        created_at = _iso_moment(datetime.now(UTC))
+        expires_at = _iso_moment(
+            datetime.now(UTC) + timedelta(milliseconds=self._approval_timeout_ms)
+        )
+        deadline = time.monotonic() + self._approval_timeout_ms / 1000.0
+        generation = self._generation
+        l3_tool_hash = self._lock_entry.l3_tools[tool_name] if self._lock_entry else None
+
+        ledger.record_approval(
+            approval_id,
+            session_id=self._session_id,
+            server_name=self.server_name,
+            tool_name=tool_name,
+            l3_tool_hash=l3_tool_hash or "",
+            args_jcs_sha256=args_jcs_sha256,
+            args_preview_redacted=_args_preview(arguments),
+            created_at=created_at,
+            expires_at=expires_at,
+            exec_id=exec_id,
+        )
+        self._audit(
+            "APPROVAL_CREATED",
+            approval_id=approval_id,
+            tool=tool_name,
+            decision="require_approval",
+            l3_tool_hash=l3_tool_hash,
+            args_jcs_sha256=args_jcs_sha256,
+        )
+
+        while True:
+            record = ledger.get_approval(approval_id)
+            status = record["status"] if record is not None else "PENDING"
+            if status == "APPROVED":
+                break
+            if status in {"DENIED", "EXPIRED", "CANCELLED"}:
+                await self._refuse(ledger, message, tool_name, approval_id, exec_id, record)
+                return
+            if time.monotonic() >= deadline:
+                # Watchdog: the atomic default-deny. Losing the CAS means a human (or the
+                # approval CLI's own sweep) decided first; the next pass reads the winner.
+                if ledger.decide_approval(
+                    approval_id,
+                    status="EXPIRED",
+                    decided_by="watchdog",
+                    decision_reason="watchdog_timeout",
+                ):
+                    await self._refuse(
+                        ledger, message, tool_name, approval_id, exec_id,
+                        {"status": "EXPIRED", "decision_reason": "watchdog_timeout"},
+                    )
+                    return
+                continue
+            await asyncio.sleep(min(APPROVAL_POLL_INTERVAL_S, max(deadline - time.monotonic(), 0.005)))
+
+        # Approved: the world must still be the one the approval was bound to.
+        if (
+            self._state.state is not RuntimeState.READY
+            or self._generation != generation
+            or (self._lock_entry is None or self._lock_entry.l3_tools.get(tool_name) != l3_tool_hash)
+        ):
+            ledger.decide_approval(
+                approval_id,
+                status="CANCELLED",
+                decided_by="runtime",
+                decision_reason="verification_changed",
+            )
+            await self._fail_preparation(ledger, exec_id, tool_name, approval_id, "verification_changed")
+            await self._answer_locally(
+                message,
+                self._denied(
+                    message.id, message.method, "SERVER_NOT_READY",
+                    DrongoErrorCode.SERVER_NOT_READY,
+                    "the verified tool definition changed while the approval was pending",
+                    tool=tool_name,
+                ),
+            )
+            return
+        if not ledger.consume_approval(approval_id):
+            await self._fail_preparation(ledger, exec_id, tool_name, approval_id, "consume_failed")
+            await self._answer_locally(
+                message,
+                self._denied(
+                    message.id, message.method, "SERVER_NOT_READY",
+                    DrongoErrorCode.SERVER_NOT_READY,
+                    "the approval can no longer be consumed", tool=tool_name,
+                ),
+            )
+            return
+
+        self._audit("APPROVAL_CONSUMED", approval_id=approval_id, tool=tool_name)
+        self._audit(
+            "TOOL_CALL_ALLOWED", outcome=OUTCOME_ALLOWED, method=message.method, tool=tool_name
+        )
+        if self._forward_client is None:
+            await self._fail_preparation(ledger, exec_id, tool_name, approval_id, "no_forwarder")
+            await self._answer_locally(
+                message,
+                make_error_response(message.id, JSONRPC_INTERNAL_ERROR, "runtime session is closed"),
+            )
+            return
+        await self._forward_client(message)
+
+    async def _refuse(
+        self,
+        ledger: ApprovalLedger,
+        message: JsonRpcMessage,
+        tool_name: str,
+        approval_id: str,
+        exec_id: str,
+        record: Mapping[str, Any],
+    ) -> None:
+        """Answer a refusal with the code its reason carries (SPEC-v0.2 §5.3)."""
+        status = record["status"]
+        reason = record.get("decision_reason") or status.lower()
+        await self._fail_preparation(ledger, exec_id, tool_name, approval_id, reason)
+        if status == "CANCELLED":
+            if reason == "drift_locked":
+                payload = self._denied(
+                    message.id, message.method, "LOCK_DRIFT", DrongoErrorCode.LOCK_DRIFT,
+                    "session is drift locked; the pending approval was cancelled",
+                    tool=tool_name,
+                )
+            else:
+                payload = self._denied(
+                    message.id, message.method, "SERVER_NOT_READY",
+                    DrongoErrorCode.SERVER_NOT_READY,
+                    "the pending approval was cancelled", tool=tool_name,
+                )
+        else:  # DENIED by a human, or EXPIRED by the watchdog
+            payload = approval_error(
+                message.id,
+                reason="APPROVAL_TIMEOUT" if status == "EXPIRED" else "APPROVAL_DENIED",
+                approval_id=approval_id,
+            )
+        await self._answer_locally(message, payload)
+
+    async def _fail_preparation(
+        self,
+        ledger: ApprovalLedger,
+        exec_id: str,
+        tool_name: str,
+        approval_id: str,
+        reason: str,
+    ) -> None:
+        """Close the ledger's PREPARED record and audit the refusal (names only)."""
+        try:
+            ledger.fail_prepared_execution(exec_id, error_code=int(DrongoErrorCode.APPROVAL_DENIED))
+        except Exception as exc:
+            self._audit(
+                "APPROVAL_LEDGER_ERROR", outcome=OUTCOME_DENIED, approval_id=approval_id,
+                tool=tool_name, reason=reason, details={"cause": repr(exc)},
+            )
+            return
+        self._audit(
+            "APPROVAL_DENIED",
+            outcome=OUTCOME_DENIED,
+            approval_id=approval_id,
+            tool=tool_name,
+            reason=reason,
+        )
+
+    def _cancel_approvals(self, reason: str) -> None:
+        """Void this session's unconsumed approvals because verification state changed or
+        the session closed (SPEC-v0.2 §5.6); the waiters answer from the ledger's reason."""
+        ledger = self._store if isinstance(self._store, ApprovalLedger) else None
+        if ledger is None:
+            return
+        try:
+            ledger.cancel_session_approvals(self._session_id, decision_reason=reason)
+        except Exception as exc:
+            self._audit(
+                "APPROVAL_LEDGER_ERROR", outcome=OUTCOME_DENIED, reason=reason,
+                details={"cause": repr(exc)},
+            )
 
     def _classify_tools_list(self, message: JsonRpcMessage) -> Mapping[str, Any] | Awaitable[None]:
         if self.launch_mode is LaunchMode.LOCK_MISSING_STUB:
@@ -479,13 +750,16 @@ class RuntimeSession:
         return make_error_response(message.id, JSONRPC_INTERNAL_ERROR, "runtime session is closed")
 
     def _tools_list_response(self, request_id: int | str | None) -> dict[str, Any]:
-        """Single filtered page from the verified snapshot: no nextCursor, policy-pruned."""
+        """Single filtered page from the verified snapshot: no nextCursor, policy-pruned.
+
+        Tools granted only through require_approval are visible as well -- their calls go
+        through the one-shot approval (SPEC-v0.2 §3.4)."""
         effective = self._effective_policy
         tools = [
             tool
             for tool in self._verified_tools
             if evaluate_effective(effective, self.server_name, str(tool["name"])).action
-            is DecisionAction.ALLOW
+            is not DecisionAction.DENY
         ]
         # Exact ID type (int or str) is preserved, as everywhere in the proxy.
         return {"jsonrpc": "2.0", "id": request_id, "result": {"tools": tools}}
@@ -539,6 +813,7 @@ class RuntimeSession:
     ) -> None:
         """Terminal for the session: nothing leaves DRIFT_LOCKED except CLOSED."""
         self._transition(RuntimeState.DRIFT_LOCKED, reason)
+        self._cancel_approvals("drift_locked")
         self._audit(
             "LOCK_DRIFT",
             outcome=OUTCOME_DENIED,
@@ -563,6 +838,7 @@ class RuntimeSession:
         verification = _Verification(trigger=trigger, future=loop.create_future())
         self._verification = verification
         self._handler_error = None
+        self._generation += 1  # approvals are bound to the generation they were asked in
         verification.future.add_done_callback(_consume_exception)
         verification.task = asyncio.create_task(
             self._run_verification(verification), name=f"drongo-verify-{trigger}"
@@ -783,6 +1059,7 @@ class RuntimeSession:
         if self._state.state is RuntimeState.CLOSED:
             return
         self._transition(RuntimeState.CLOSED, reason)
+        self._cancel_approvals("session_closed")
         self._audit("SESSION_CLOSED", reason=reason)
 
     async def close(self) -> None:

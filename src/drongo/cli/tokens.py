@@ -51,7 +51,8 @@ def run_tokens(
         tool_names = sorted(entry.l3_tools)
         # A locked server missing from drongo.yaml exposes nothing under the profile.
         allowed = (
-            PolicyEngine.filter_tools(resolved.effective_policy, name, tool_names)
+            # The token estimate prunes exactly like tools/list (SPEC-v0.2 §3.4).
+            PolicyEngine.visible_tools(resolved.effective_policy, name, tool_names)
             if name in config.servers
             else []
         )
