@@ -24,6 +24,9 @@ drongo="$smoke_dir/venv/bin/drongo"
 expected="$("$python" -I -c 'from importlib.metadata import version; from drongo import __version__; assert version("mcp-drongo") == __version__; print(__version__)')"
 
 "$drongo" --help
+"$drongo" daemon --help
+"$drongo" approve --help
+"$drongo" state --help
 version="$("$drongo" --version)"
 printf '%s\n' "$version"
 [[ "$version" == "drongo $expected" ]]

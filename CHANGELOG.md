@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.0]
+
+- **M12.** Froze the v0.3 configuration and lock contracts, including remote L1 hashes, TLS channel evidence, secret-based pool keys, and compatibility with existing stdio locks. Added `httpx` solely for the remote upstream client.
+- **M13.** Added Streamable HTTP and legacy SSE upstreams, redirect refusal, TLS SPKI and CA verification, remote secret redaction, and conservative `UNKNOWN` handling when a dispatched call loses its response.
+- **M14.** Added `drongod` with start, stop, status, and reload commands, same-user Unix sockets, and optional authenticated loopback HTTP. Added four isolation levels with idle reclamation and pool-wide drift propagation. `wrap` now automatically attaches, with explicit standalone and daemon-required modes.
+- **M15.** Added stateful downstream Streamable HTTP with JSON and SSE, policy-filtered progressive discovery after complete L3/L4 verification, dual token estimates, and journaled HTTP endpoint sync and preview for Codex, Claude Code, and VS Code.
+- **M16.** Added v0.2.0 upgrade coverage using the legacy lock and SQLite schema. Runs GT-46 through GT-60 alongside the previous Golden Tests in the Linux/macOS Python 3.12 and 3.13 matrix, with isolated wheel smoke checks.
+
 ## [0.2.0]
 
 - Three-state tool policy: `require_approval` in profiles and `extra_require_approval` in workspace configs, judged after explicit deny and before explicit allow, with workspace overrides only ever tightening permissions.
@@ -20,5 +28,6 @@
 - Client import with secret references and redacted integrity and sync plans. `sync` defaults to all enabled clients and reports launch fields it clears during explicit adoption.
 - Apache-2.0 packaging, Linux and macOS CI on Python 3.12 and 3.13, isolated wheel smoke tests, and Trusted Publishing workflows for TestPyPI and PyPI.
 
+[0.3.0]: https://github.com/1an-y/Drongo/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/1an-y/Drongo/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/1an-y/Drongo/releases/tag/v0.1.0

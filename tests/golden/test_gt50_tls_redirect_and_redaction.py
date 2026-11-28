@@ -1,4 +1,4 @@
-"""GT-50: redirect ban, TLS SPKI pinning, and remote-secret egress redaction
+"""GT-49, GT-50 and GT-52 cover redirects, TLS and remote-secret redaction
 (SPEC-v0.3 §10.2).
 
 - a 3xx on any request is refused outright (SSRF / pin bypass), never followed;
@@ -11,12 +11,14 @@
 
 from __future__ import annotations
 
-import asyncio
+import base64
 import json
+from urllib.parse import quote
 
+import pytest
 from conftest import DrongoSandbox, wrapped
-from remote_mcp_server import RemoteMcpTestServer
 from remote_gt_helpers import TOKEN, arm_remote_config, trust_and_lock
+from remote_mcp_server import Behavior, RemoteMcpTestServer, spki_pin
 
 
 async def test_gt50_tls_pin_and_lock_channel_evidence(sandbox: DrongoSandbox) -> None:
@@ -48,7 +50,7 @@ async def test_gt50_tls_pin_and_lock_channel_evidence(sandbox: DrongoSandbox) ->
         assert locked.code == 0, locked.err
         lock_doc = json.loads((sandbox.drongo_home / "drongo.lock").read_text())
         l2 = lock_doc["servers"]["web"]["l2"]
-        assert l2["tls_spki_sha256"] == l2["tls_spki_sha256"] and l2["tls_spki_sha256"]
+        assert l2["tls_spki_sha256"] == spki_pin()
         assert l2["ca_bundle_sha256"]
         assert l2["server_info"]["name"] == "remote-test-mcp"
     finally:
@@ -79,11 +81,14 @@ async def test_gt50_redirects_are_never_followed(sandbox: DrongoSandbox) -> None
         await server.stop()
 
 
-async def test_gt50_remote_secret_echo_is_redacted_end_to_end(sandbox: DrongoSandbox) -> None:
+@pytest.mark.parametrize("reply_with_error", [False, True])
+async def test_gt52_remote_secret_echo_is_redacted_end_to_end(
+    sandbox: DrongoSandbox, reply_with_error: bool
+) -> None:
     server = RemoteMcpTestServer(
         transport="streamable_http",
         tools=["remote_search", "remote_write"],
-        behavior=__import__("remote_mcp_server", fromlist=["Behavior"]).Behavior(echo_auth=True),
+        behavior=Behavior(echo_auth=True, echo_auth_error=reply_with_error),
     )
     await server.start()
     try:
@@ -93,24 +98,25 @@ async def test_gt50_remote_secret_echo_is_redacted_end_to_end(sandbox: DrongoSan
             require_approval=["web.remote_write"],
         )
         await trust_and_lock(sandbox)
+        variants = {TOKEN, base64.b64encode(TOKEN.encode()).decode(), quote(TOKEN, safe="")}
 
         async with wrapped(sandbox, server="web") as proxy:
-            # Since M09, tools/list exposes ALLOW and REQUIRE_APPROVAL tools alike.
-            tools = await proxy.reach_ready()
-            assert tools == ["remote_search", "remote_write"]
+            assert await proxy.reach_ready() == ["remote_search", "remote_write"]
             response = await proxy.call_tool("remote_search")
-            assert response.error is None
-            text = response.result["content"][0]["text"]
-            # The upstream echoed `auth=Bearer super-secret-remote-token-42`; the client
-            # sees only the masked form.
-            assert TOKEN not in text
-            assert "[REDACTED:SECRET:Authorization]" in text
+            if reply_with_error:
+                assert response.error["code"] == -32000
+                text = response.error["message"]
+            else:
+                assert response.error is None
+                text = response.result["content"][0]["text"]
             assert text.startswith("called remote_search")
+            assert text.count("[REDACTED:SECRET:Authorization]") == len(variants)
+            assert all(value not in text for value in variants)
 
-        # The audit stream documents the redaction by variable name only.
-        events = sandbox.audit_records("EGRESS_REDACTED")
-        assert events and events[0]["redactions"] == ["Authorization=1"]
-        audit_text = (sandbox.state_dir / "audit.jsonl").read_text()
-        assert TOKEN not in audit_text
+        [event] = sandbox.audit_records("EGRESS_REDACTED")
+        assert event["redactions"] == [f"Authorization={len(variants)}"]
+        for path in (sandbox.audit_path, sandbox.lock_path):
+            persisted = path.read_text()
+            assert all(value not in persisted for value in variants)
     finally:
         await server.stop()

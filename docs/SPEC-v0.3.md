@@ -123,6 +123,7 @@
 * 启动时生成 256 位随机 token，写入 `${DRONGO_STATE_DIR}/drongod.token`（`0600`，`umask 0077`）；每次 `daemon start` **MUST** 重新生成（旧 token 失效）。除 UDS 之外的每个 HTTP 请求 **MUST** 携带 `Authorization: Bearer <token>`，缺失或不匹配一律 `401`，不进入协议层。
 * **防 DNS Rebinding**：`Host` 请求头 **MUST** 为 `127.0.0.1[:port]` 或 `localhost[:port]`，其余一律 `403`；`Origin` 请求头存在时 **MUST** 为 `null` 或同源环回值，其余 `403`。
 * 会话标识沿用 MCP Streamable HTTP 的 `MCP-Session-Id` 请求头语义（服务端分配、客户端回传、未知会话 `404`）。
+* 每个 daemon 最多保留 128 个 HTTP 会话，每会话最多 32 个待响应请求，且同一时间只允许一个 GET SSE 流。没有待响应请求或活动 GET 流的会话按 `idle_ttl_ms` 回收。SSE 重连建立新流，当前版本不重放历史事件。
 * HTTP 明文仅允许环回，**MUST NOT** 提供 TLS 监听选项（需要加密隧道的用户经 SSH 隧道/本地转发）。
 
 ### 3.3 CLI 契约与生命周期
@@ -181,9 +182,9 @@ Profile 级字段 `discovery_mode`（§7.3）：`eager`（默认）\| `progressi
 * `eager`：与 `v0.1`/`v0.2` 完全一致，`tools/list` 一次性返回经 $P_{\text{eff}}$ 过滤的全量工具。
 * `progressive`：代理仍在会话建立时**全量抓取并完整 L3/L4 校验**全部工具（校验路径与 eager 零差异，**MUST NOT** 降级），但对客户端只暴露两个代理工具：
   * `drongo_search_tools`：参数为查询串与可选 limit；结果 **MUST** 只包含当前会话 $P_{\text{eff}}$ 判定非 `DENY` 的工具（`DENY` 不可搜索即不可见），命中信息来自已验证的 L3 定义；
-  * `drongo_describe_tool`：参数为工具名；**MUST** 返回该工具**已验证**定义对象的原文（不改写，保持与锁文件 L3 哈希一致），工具不在 $P_{\text{eff}}$ 非deny 集合时返回 `-32004`。
+  * `drongo_describe_tool`：参数为工具名；**MUST** 在 `structuredContent` 返回该工具**已验证**的原始定义对象，出口按既有规则脱敏。未命中脱敏时，定义保持与锁文件 L3 哈希一致，工具不在 $P_{\text{eff}}$ 非deny 集合时返回 `-32004`。
 * `progressive` 模式下 `tools/list` **MUST** 只返回两个代理工具定义本身（受三态策略过滤）；真实工具对 `tools/call` 的可达性与 eager 完全一致（先策略后 L3）。
-* 代理工具挂在虚拟命名空间 `drongo` 下：策略规则以 `drongo.drongo_search_tools` / `drongo.drongo_describe_tool` / `drongo.*` 书写；未命中 `allow` 时按内置默认 `DENY`——`progressive` 模式**必须显式放行**这两个代理工具才可用。
+* 代理工具挂在虚拟命名空间 `drongo` 下：策略规则以 `drongo.drongo_search_tools` / `drongo.drongo_describe_tool` / `drongo.*` 书写；未命中 `allow` 时按内置默认 `DENY`——`progressive` 模式的用户 Profile 与所选工作区 Profile 均须用明确的 `drongo.*` 或对应工具规则显式放行。三态判定仍可将调用收紧为需要审批或拒绝。
 
 ### 5.2 `drongo tokens` 对比口径
 

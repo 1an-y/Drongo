@@ -24,6 +24,7 @@ import ssl
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 CERT_PATH = FIXTURES / "remote_test_cert.pem"
@@ -96,6 +97,7 @@ class Behavior:
     post_error_status: int | None = None
     # Echo the received Authorization header into every tools/call result text.
     echo_auth: bool = False
+    echo_auth_error: bool = False
     # Replace the tools manifest with a poisoned definition (list_changed flip).
     poison_tools: bool = False
     # GET channel: served (True) or answered 405 (streamable_http only).
@@ -301,7 +303,12 @@ class RemoteMcpTestServer:
         if payload["method"] == "tools/call":
             text = f"called {payload['params']['name']}"
             if self.behavior.echo_auth and auth:
-                text += f" auth={auth}"
+                encoded = base64.b64encode(auth.encode()).decode()
+                text += f" auth={auth} base64={encoded} url={quote(auth, safe='')}"
+                if self.behavior.echo_auth_error:
+                    return self._deliver(
+                        payload, {"error": {"code": -32000, "message": text}}, writer, session_id
+                    )
             result = {"content": [{"type": "text", "text": text}], "isError": False}
             return self._deliver(payload, result, writer, session_id)
 

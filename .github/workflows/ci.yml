@@ -34,7 +34,10 @@ jobs:
           enable-cache: false
       - run: uv python install "$UV_PYTHON"
       - run: uv run --locked python scripts/check_dependencies.py
-      - run: uv run --locked pytest -v
+      - name: Run the full suite with short Unix socket paths
+        run: |
+          test_tmp="$(mktemp -d /tmp/drongo-ci.XXXXXX)"
+          uv run --locked pytest -v --basetemp "$test_tmp"
       - run: uv build --no-sources
       - run: bash scripts/smoke_wheel.sh dist/*.whl
       - name: Upload verified distributions

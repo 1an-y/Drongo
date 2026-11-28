@@ -8,7 +8,7 @@
 
 **Unify · Verify · Protect**
 
-Drongo is a declarative Model Context Protocol (MCP) control plane and runtime security gateway. Define your upstream servers once, sync their proxy entries to Codex, Claude Code, and VS Code, and enforce the same tool policy when each client calls them. v0.2 adds stateful governance on top of that static policy: tools can require a one-shot human approval, non-idempotent calls survive a crash without blind retries, and injected secrets are masked on their way out. stdio servers on Linux and macOS; Python 3.12 or later.
+Drongo is a declarative Model Context Protocol (MCP) control plane and runtime security gateway. Define your upstream servers once, sync their proxy entries to Codex, Claude Code, and VS Code, and enforce the same tool policy when each client calls them. v0.2 adds stateful governance on top of that static policy: tools can require a one-shot human approval, non-idempotent calls survive a crash without blind retries, and injected secrets are masked on their way out. Drongo supports stdio and remote HTTP/SSE upstreams on Linux and macOS with Python 3.12 or later.
 
 ## Quick start
 
@@ -149,11 +149,19 @@ drongo state resolve EXEC_ID --note "branch was never deleted"
 
 Tool responses are also scanned on their way back: values Drongo injected as secrets (and their Base64 or URL-encoding variants) are replaced with `[REDACTED:SECRET:KEY_NAME]` before the client ever sees them.
 
+## Remote upstreams and the local daemon
+
+- **Remote upstreams.** Choose `streamable_http` or legacy `sse`. Drongo checks the locked launch configuration (L1), TLS channel evidence (L2), and the complete tool definitions (L3). HTTPS is the default and redirects are rejected. You can pin the server’s TLS SPKI and provide a CA bundle whose digest is tracked in the lock. Injected authorization values are redacted at egress. A call that loses its response remains unresolved and becomes `UNKNOWN` during the next ledger sweep.
+- **`drongod`.** Use `drongo daemon start`, `stop`, `status`, and `reload` to manage the daemon. The Unix socket accepts the current user only. Optional loopback Streamable HTTP is off by default and checks Bearer authorization, Host, and Origin. By default `wrap` attaches when the daemon is reachable and falls back to a direct connection when the socket is absent or refuses the connection. `--standalone` forces a direct connection and `--require-daemon` requires an attachment.
+- **Instance pooling.** Choose `per-session` (default), `per-workspace`, `per-profile`, or `shared`. Upstream launch changes and secret rotations use distinct pool keys. Each attached session keeps its own governance state.
+- **Progressive discovery.** Set `discovery_mode: progressive` on the Profile and explicitly allow `drongo.*` or the individual discovery tools. The client sees the permitted search and describe tools. Drongo still verifies all upstream tool definitions and capabilities. `drongo tokens` compares the eager and progressive definition budgets.
+- **HTTP endpoint sync.** Enable `daemon.http`, then pass the loopback origin to `drongo sync --endpoint` or `drongo plan --endpoint`. The generated entries carry the daemon address and any required transport type. Configure the Bearer token from `${DRONGO_STATE_DIR}/drongod.token` separately in the client. Sync leaves the plaintext token out of client configuration and plan output.
+
 ## Architecture and boundaries
 
-- **Unify.** The control plane manages user configuration, workspace trust, lockfiles, and client sync. Client entries launch `drongo wrap <server>`. Each workspace policy is bounded by the user's configured permissions.
+- **Unify.** The control plane manages user configuration, workspace trust, lockfiles, and client sync. Client entries launch `drongo wrap <server>` by default. HTTP endpoint mode points them at `drongod`. Each workspace policy is bounded by the user's configured permissions.
 - **Verify.** The integrity engine records launch configuration, reports the level of execution provenance it can establish, and fingerprints the complete tool and capability snapshots.
-- **Protect.** Each stdio session has its own runtime proxy. The proxy checks protocol methods in both directions, validates tools before making them available, and applies default-deny policy to calls. Upstream drift can block the session.
+- **Protect.** Each downstream session has its own policy, approvals, and execution ledger. The proxy checks protocol methods in both directions, validates tools before making them available, and applies default-deny policy to calls. Upstream drift can block the session.
 
 ### Explicit Non-Guarantees
 
@@ -163,11 +171,13 @@ Tool responses are also scanned on their way back: values Drongo injected as sec
 - Client sync uses atomic replacement per file and a recovery journal across files. Other applications can still edit those files independently.
 - An approval is not a semantic review: it confirms the tool, the verified definition, and the exact arguments once. It does **not** judge whether the call is a good idea, and an approved call that has been sent cannot be recalled.
 - Crash recovery is conservative, not exactly-once: a call that died between the ledger write and the upstream write is blocked as `UNKNOWN` even if it never executed, and resolving it cannot undo a side effect that did happen.
+- A remote upstream can silently change its code while keeping the same TLS identity and tool schema. The integrity lock verifies the channel evidence and tool definitions it can observe.
+- Reconnecting to a loopback HTTP SSE stream starts a new stream. Historical events are unavailable for replay.
 - Egress redaction matches the injected secret values and common encodings exactly. It does **not** catch split values, custom encodings, or credentials Drongo never held, and it does not constrain what an upstream sends directly to the network.
 
 ## Documentation
 
-- [Technical specification](docs/SPEC-v0.1.md) and the [v0.2 increment](docs/SPEC-v0.2.md)
+- [Technical specification](docs/SPEC-v0.1.md), [v0.2 increment](docs/SPEC-v0.2.md), and [v0.3 increment](docs/SPEC-v0.3.md)
 - [Architecture](docs/ARCHITECTURE.md) and [threat model](docs/THREAT_MODEL.md)
 - [Acceptance tests](docs/ACCEPTANCE_TESTS.md)
 - [Changelog](CHANGELOG.md)

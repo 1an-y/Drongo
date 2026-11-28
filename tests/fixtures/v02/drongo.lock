@@ -1,0 +1,35 @@
+{
+  "schema_version": "0.1",
+  "servers": {
+    "mock": {
+      "estimated_tool_def_tokens": 187,
+      "l1_launch_hash": "sha256:a3aa8fcdad463482854e84691d6187052a589a5ac0f79a103f80067db213ff14",
+      "l2": {
+        "guarantee": "dev_unpinned"
+      },
+      "l3_tools": {
+        "delete_file": "sha256:54941a9df8fc1ea39783a02450386eb4f2252d681893a9218367da1ffe437088",
+        "echo_env": "sha256:5c93b81528184b56d7c5531426e73b1abec8d2ce33cc3ad7e71ac3620f6fc69e",
+        "read_file": "sha256:c996143454ae357bef7de87b183e448dde4cecadd92ef9b6ba7013b99ccbbb32",
+        "write_file": "sha256:cae49076c046f0b068898151c4e9f84a9c5e9fa37a2da7b15b569fb4f7c1b1f3"
+      },
+      "l4_capabilities": {
+        "capabilities": {
+          "logging": {},
+          "tools": {
+            "listChanged": true
+          }
+        },
+        "protocolVersion": "2025-11-25",
+        "tools_manifest_sha256": "sha256:137a38731304359d85662825a889a907f10605cba14ebaf17448827ca5310fac"
+      },
+      "static_warnings": [],
+      "tool_def_jcs_bytes": {
+        "delete_file": 190,
+        "echo_env": 181,
+        "read_file": 184,
+        "write_file": 187
+      }
+    }
+  }
+}
