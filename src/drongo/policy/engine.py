@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from drongo.policy.glob import match_tool_pattern
+from drongo.policy.parameters import ParamRule, assertion
 
 
 class DecisionAction(str, Enum):
@@ -23,6 +24,7 @@ class DecisionReason(str, Enum):
     DEFAULT_DENY = "default_deny"
     SERVER_NOT_IN_PROFILE = "server_not_in_profile"
     SERVER_NOT_IN_EFFECTIVE_SET = "server_not_in_effective_set"
+    PARAM_RULE = "param_rule"
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +36,7 @@ class ProfilePolicy:
     allow: tuple[str, ...]
     deny: tuple[str, ...]
     require_approval: tuple[str, ...] = ()
+    param_rules: tuple[ParamRule, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +48,7 @@ class EffectivePolicy:
     workspace_profile: ProfilePolicy | None = None
     extra_deny: tuple[str, ...] = ()
     extra_require_approval: tuple[str, ...] = ()
+    extra_param_rules: tuple[ParamRule, ...] = ()
 
     @property
     def effective_servers(self) -> frozenset[str]:
@@ -151,6 +155,48 @@ def evaluate_effective(
                 )
 
     return decision
+
+
+def evaluate_call(
+    effective: EffectivePolicy,
+    server: str,
+    tool: str,
+    arguments: dict[str, object] | None,
+    workspace: str,
+    *,
+    virtual: bool = False,
+) -> tuple[PolicyDecision, bool, tuple[str, ...]]:
+    """Return the strictest decision, whether parameters are governed, and failing rule names."""
+    decision = evaluate_effective(effective, server, tool, virtual=virtual)
+    if decision.action is DecisionAction.DENY:
+        return decision, False, ()
+    workspace_profile = effective.workspace_profile
+    rule_groups = (
+        (effective.user_profile.name, effective.user_profile.param_rules),
+        (workspace_profile.name, workspace_profile.param_rules) if workspace_profile else (None, ()),
+        (workspace_profile.name if workspace_profile else None, effective.extra_param_rules),
+    )
+    applicable = False
+    failures = []
+    for profile_name, rules in rule_groups:
+        for rule in rules:
+            if not match_tool_pattern(rule.tool, server, tool):
+                continue
+            applicable = True
+            result = None if arguments is None else assertion(rule, arguments, workspace)
+            if result is True:
+                continue
+            failures.append(rule.name)
+            action = (
+                DecisionAction.DENY
+                if result is None or rule.on_failure == "deny"
+                else DecisionAction.REQUIRE_APPROVAL
+            )
+            if decision.action is DecisionAction.ALLOW or (
+                action is DecisionAction.DENY and decision.action is not DecisionAction.DENY
+            ):
+                decision = PolicyDecision(action, DecisionReason.PARAM_RULE, rule.name, profile_name)
+    return decision, applicable, tuple(dict.fromkeys(failures))
 
 
 class PolicyEngine:

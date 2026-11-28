@@ -88,6 +88,7 @@ def resolve_effective_policy(
         workspace_profile=ws_policy,
         extra_deny=ws_config.extra_deny if ws_config else (),
         extra_require_approval=ws_config.extra_require_approval if ws_config else (),
+        extra_param_rules=ws_config.extra_param_rules if ws_config else (),
     )
 
     return ResolvedEffectiveConfig(

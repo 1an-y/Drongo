@@ -7,6 +7,7 @@ from drongo.policy.engine import (
     PolicyDecision,
     PolicyEngine,
     ProfilePolicy,
+    evaluate_call,
     evaluate_effective,
     evaluate_profile,
 )
@@ -19,6 +20,7 @@ __all__ = [
     "PolicyDecision",
     "PolicyEngine",
     "ProfilePolicy",
+    "evaluate_call",
     "evaluate_effective",
     "evaluate_profile",
     "match_tool_pattern",

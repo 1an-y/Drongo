@@ -442,6 +442,7 @@ async def run_wrap(
         on_list_changed=config.defaults.on_list_changed,
         probe_timeout_ms=config.defaults.probe_timeout_ms,
         approval_timeout_ms=config.defaults.approval_timeout_ms,
+        workspace=str(resolved.workspace_dir),
         audit=audit,
         store=store,
         drift_details=drift_details,

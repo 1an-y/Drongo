@@ -24,7 +24,6 @@ from drongo.config.models import (
     DefaultsConfig,
     DrongoConfig,
     IntegrityConfig,
-    ParamRule,
     ProfileConfig,
     ServerConfig,
     WorkspaceConfig,
@@ -36,6 +35,7 @@ from drongo.config.paths import (
     validate_placeholders,
 )
 from drongo.policy import validate_pattern
+from drongo.policy.parameters import ParamRule, normalize_host
 
 SUPPORTED_SCHEMA_VERSION = "0.1"
 SUPPORTED_LIST_CHANGED_MODES = frozenset({"strict", "reverify"})
@@ -676,11 +676,10 @@ def _parse_param_operand(operator: str, value: Any, *, field: str) -> Any:
             ):
                 return value
         case "host_in" | "host_not_in":
-            if isinstance(value, list) and value and all(
-                isinstance(host, str) and re.fullmatch(r"[A-Za-z0-9.:-]+", host)
-                for host in value
-            ):
-                return tuple(value)
+            if isinstance(value, list) and value:
+                hosts = tuple(normalize_host(host) if isinstance(host, str) else None for host in value)
+                if all(host is not None for host in hosts):
+                    return hosts
         case "equals":
             if _is_rule_scalar(value):
                 return value

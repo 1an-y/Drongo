@@ -8,6 +8,7 @@ from pathlib import Path
 
 from drongo.config.paths import expand_placeholders
 from drongo.policy import EffectivePolicy, ProfilePolicy
+from drongo.policy.parameters import ParamRule
 
 #: Remote upstream transports (SPEC-v0.3 §2.1). stdio remains the default.
 REMOTE_TRANSPORTS: frozenset[str] = frozenset({"streamable_http", "sse"})
@@ -15,19 +16,6 @@ REMOTE_TRANSPORTS: frozenset[str] = frozenset({"streamable_http", "sse"})
 #: Default pool-instance idle reclaim budget (SPEC-v0.3 §7.1).
 DEFAULT_DAEMON_IDLE_TTL_MS = 300000
 DEFAULT_MAX_LEASE_TTL_MS = 3600000
-
-type RuleScalar = str | int | float | bool | None
-
-
-@dataclass(frozen=True, slots=True)
-class ParamRule:
-    name: str
-    tool: str
-    argument: tuple[str, ...]
-    operator: str
-    value: RuleScalar | tuple[RuleScalar, ...]
-    on_failure: str
-
 
 @dataclass(frozen=True, slots=True)
 class DefaultsConfig:
@@ -119,6 +107,7 @@ class ProfileConfig:
             allow=self.allow,
             deny=self.deny,
             require_approval=self.require_approval,
+            param_rules=self.param_rules,
         )
 
 

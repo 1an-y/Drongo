@@ -33,6 +33,7 @@ from drongo.policy import (
     DecisionAction,
     EffectivePolicy,
     PolicyDecision,
+    evaluate_call,
     evaluate_effective,
 )
 from drongo.policy.discovery import DEFINITIONS, DESCRIBE, visible_discovery_tools
@@ -190,6 +191,7 @@ class RuntimeSession:
         audit: AuditSink,
         store: StateStore,
         approval_timeout_ms: int = 60000,
+        workspace: str = "",
         drift_details: Sequence[str] = (),
         send_to_client: SendToClient | None = None,
     ) -> None:
@@ -201,6 +203,7 @@ class RuntimeSession:
         self.launch_mode = launch_mode
         self._progressive = discovery_mode == "progressive"
         self._effective_policy = effective_policy
+        self._workspace = workspace
         self._lock_entry = lock_entry
         self._list_changed_mode = on_list_changed
         self._probe_timeout_ms = probe_timeout_ms
@@ -507,17 +510,27 @@ class RuntimeSession:
                 message.id, JSONRPC_INTERNAL_ERROR, "runtime session is closed"
             )
 
-        if self._progressive and tool_name in DEFINITIONS:
-            decision = evaluate_effective(self._effective_policy, "drongo", tool_name, virtual=True)
+        local = self._progressive and tool_name in DEFINITIONS
+        decision, governed, failures = evaluate_call(
+            self._effective_policy,
+            "drongo" if local else self.server_name,
+            tool_name,
+            self._tool_arguments(message),
+            self._workspace,
+            virtual=local,
+        )
+        for name in failures:
+            self._audit("PARAM_RULE_MATCHED", tool=tool_name, matched_rule=name)
+
+        if local:
             if decision.action is DecisionAction.DENY:
                 return self._policy_denied(message, tool_name, decision)
             if decision.action is DecisionAction.REQUIRE_APPROVAL:
                 ledger = self._store if isinstance(self._store, ApprovalLedger) else None
-                return self._approval_flow(message, tool_name, ledger)
+                return self._approval_flow(message, tool_name, ledger, governed=governed)
             return self.redact_outbound(self._discovery_response(message, tool_name))
 
         # Policy first: a hidden tool is indistinguishable from a non-existent one.
-        decision = evaluate_effective(self._effective_policy, self.server_name, tool_name)
         if decision.action is DecisionAction.DENY:
             return self._policy_denied(message, tool_name, decision)
         # Then membership in the locked L3 manifest.
@@ -529,7 +542,7 @@ class RuntimeSession:
         ledger = self._store if isinstance(self._store, ApprovalLedger) else None
         if decision.action is DecisionAction.REQUIRE_APPROVAL:
             # One-shot human approval; answered later, without blocking the session.
-            return self._approval_flow(message, tool_name, ledger)
+            return self._approval_flow(message, tool_name, ledger, governed=governed)
 
         if ledger is not None:
             # ALLOW flow: the pre-dispatch transaction goes first -- only a committed
@@ -606,7 +619,7 @@ class RuntimeSession:
         return self._lock_entry.l3_tools.get(name) if self._lock_entry else None
 
     @staticmethod
-    def _tool_arguments(message: JsonRpcMessage) -> Mapping[str, Any] | None:
+    def _tool_arguments(message: JsonRpcMessage) -> dict[str, Any] | None:
         """The call's arguments as a JSON object; `{}` when absent, None when malformed."""
         params = message.params if isinstance(message.params, dict) else {}
         arguments = params.get("arguments", {})
@@ -633,7 +646,8 @@ class RuntimeSession:
         return execution_unknown_error(message.id, exec_id=blocked_by)
 
     def _approval_flow(
-        self, message: JsonRpcMessage, tool_name: str, ledger: ApprovalLedger | None
+        self, message: JsonRpcMessage, tool_name: str, ledger: ApprovalLedger | None,
+        *, governed: bool
     ) -> Awaitable[None]:
         """The deferred one-shot approval (SPEC-v0.2 §5): create the binding, wait for a
         CAS decision or the watchdog, recheck the world, consume, dispatch, forward."""
@@ -644,14 +658,15 @@ class RuntimeSession:
                     message.id, JSONRPC_INTERNAL_ERROR, "no approval ledger is available"
                 ),
             )
-        return self._run_approval_flow(ledger, message, tool_name)
+        return self._run_approval_flow(ledger, message, tool_name, governed=governed)
 
     async def _answer_locally(self, message: JsonRpcMessage, payload: Mapping[str, Any]) -> None:
         if self._send is not None:
             await self._send(payload)
 
     async def _run_approval_flow(
-        self, ledger: ApprovalLedger, message: JsonRpcMessage, tool_name: str
+        self, ledger: ApprovalLedger, message: JsonRpcMessage, tool_name: str,
+        *, governed: bool
     ) -> None:
         arguments = self._tool_arguments(message)
         if arguments is None:
@@ -690,7 +705,7 @@ class RuntimeSession:
             tool_name=tool_name,
             l3_tool_hash=l3_tool_hash or "",
             args_jcs_sha256=args_jcs_sha256,
-            args_preview_redacted=_args_preview(arguments),
+            args_preview_redacted="[REDACTED]" if governed else _args_preview(arguments),
             created_at=created_at,
             expires_at=expires_at,
             exec_id=exec_id,
