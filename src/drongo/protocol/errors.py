@@ -160,6 +160,26 @@ def approval_error(
     )
 
 
+def execution_unknown_error(
+    request_id: int | str | None,
+    *,
+    exec_id: str,
+) -> dict[str, Any]:
+    """A -32010 block: an identical earlier call has an unresolved outcome; `data`
+    carries the ledger record to review and how to unblock (SPEC-v0.2 §6.4)."""
+    return make_error_response(
+        request_id,
+        DrongoErrorCode.EXECUTION_STATE_UNKNOWN,
+        "An identical earlier call has an unresolved outcome",
+        data={
+            "reason": "EXECUTION_STATE_UNKNOWN",
+            "exec_id": exec_id,
+            "hint": "review the external system, then run: "
+            'drongo state resolve <exec_id> --note "<what actually happened>"',
+        },
+    )
+
+
 def method_not_allowed_error(
     request_id: int | str | None,
     method: str | None = None,

@@ -42,10 +42,12 @@ from drongo.protocol import (
     MethodPolicyDecision,
     approval_error,
     evaluate_method_policy,
+    execution_unknown_error,
     is_supported_protocol_version,
     make_error_response,
     method_not_allowed_error,
 )
+from drongo.runtime.egress import redact_secret_values
 from drongo.runtime.launch import LaunchMode
 from drongo.runtime.state import NOT_READY_STATES, RuntimeState, ServerRuntimeState
 from drongo.storage import (
@@ -53,6 +55,7 @@ from drongo.storage import (
     OUTCOME_DENIED,
     OUTCOME_INFO,
     ApprovalLedger,
+    ApprovalRaceLostError,
     AuditSink,
     StateStore,
     StateTransition,
@@ -85,6 +88,7 @@ _PUBLIC_MESSAGES: dict[DrongoErrorCode, str] = {
     DrongoErrorCode.UNKNOWN_TOOL: "Tool not found in locked manifest",
     DrongoErrorCode.LOCK_MISSING: "Missing drongo.lock entry for target server",
     DrongoErrorCode.APPROVAL_DENIED: "Tool invocation was not approved",
+    DrongoErrorCode.EXECUTION_STATE_UNKNOWN: "An identical earlier call has an unresolved outcome",
     DrongoErrorCode.LOCK_DRIFT: "Integrity lock drift detected",
     DrongoErrorCode.SERVER_NOT_READY: "Server runtime is not ready",
     DrongoErrorCode.UPSTREAM_TIMEOUT: "Integrity verification timed out",
@@ -199,6 +203,9 @@ class RuntimeSession:
         self._forward_client: ForwardClient | None = None
         self._secrets: dict[str, str] = {}
         self._generation = 0
+        #: client_id -> (exec_id, tool_name) for calls this session has dispatched and
+        #: whose upstream response has not closed the ledger record yet (SPEC-v0.2 §6.2).
+        self._inflight: dict[Any, tuple[str, str]] = {}
         self._request_upstream: RequestUpstream | None = None
         self._reclaim_upstream: ReclaimUpstream | None = None
         self._verification: _Verification | None = None
@@ -495,19 +502,68 @@ class RuntimeSession:
                 message.id, message.method, "UNKNOWN_TOOL", DrongoErrorCode.UNKNOWN_TOOL,
                 "tool is not in the locked L3 manifest", tool=tool_name,
             )
+        ledger = self._store if isinstance(self._store, ApprovalLedger) else None
         if decision.action is DecisionAction.REQUIRE_APPROVAL:
             # One-shot human approval; answered later, without blocking the session.
-            return self._approval_flow(message, tool_name)
+            return self._approval_flow(message, tool_name, ledger)
+
+        if ledger is not None:
+            # ALLOW flow: the pre-dispatch transaction goes first -- only a committed
+            # DISPATCHED record lets the frame reach the upstream (SPEC-v0.2 §6.1).
+            arguments = self._tool_arguments(message)
+            if arguments is None:
+                return self._invalid_arguments(message)
+            try:
+                args_jcs_sha256 = jcs_sha256(arguments)
+            except Exception:
+                return self._invalid_arguments(message, "cannot be canonicalized")
+            exec_id, blocked_by = ledger.dispatch_execution(
+                session_id=self._session_id,
+                server_name=self.server_name,
+                tool_name=tool_name,
+                args_jcs_sha256=args_jcs_sha256,
+            )
+            if blocked_by is not None:
+                return self._execution_unknown(message, tool_name, blocked_by)
+            self._inflight[message.id] = (exec_id, tool_name)
 
         self._audit(
             "TOOL_CALL_ALLOWED", outcome=OUTCOME_ALLOWED, method=message.method, tool=tool_name
         )
         return None  # forward through the bridge (ID translation)
 
-    def _approval_flow(self, message: JsonRpcMessage, tool_name: str) -> Awaitable[None]:
+    @staticmethod
+    def _tool_arguments(message: JsonRpcMessage) -> Mapping[str, Any] | None:
+        """The call's arguments as a JSON object; `{}` when absent, None when malformed."""
+        params = message.params if isinstance(message.params, dict) else {}
+        arguments = params.get("arguments", {})
+        if arguments is None:
+            return {}
+        return arguments if isinstance(arguments, dict) else None
+
+    def _invalid_arguments(self, message: JsonRpcMessage, why: str = "") -> dict[str, Any]:
+        detail = "tools/call arguments must be a JSON object"
+        if why:
+            detail = f"tools/call arguments {why}"
+        return make_error_response(message.id, JSONRPC_INVALID_PARAMS, detail)
+
+    def _execution_unknown(
+        self, message: JsonRpcMessage, tool_name: str, blocked_by: str
+    ) -> dict[str, Any]:
+        """-32010: an identical earlier call has an unresolved outcome (SPEC-v0.2 §6.4)."""
+        self._audit(
+            "EXECUTION_UNKNOWN_BLOCKED",
+            outcome=OUTCOME_DENIED,
+            tool=tool_name,
+            blocked_by=blocked_by,
+        )
+        return execution_unknown_error(message.id, exec_id=blocked_by)
+
+    def _approval_flow(
+        self, message: JsonRpcMessage, tool_name: str, ledger: ApprovalLedger | None
+    ) -> Awaitable[None]:
         """The deferred one-shot approval (SPEC-v0.2 §5): create the binding, wait for a
-        CAS decision or the watchdog, recheck the world, consume, forward."""
-        ledger = self._store if isinstance(self._store, ApprovalLedger) else None
+        CAS decision or the watchdog, recheck the world, consume, dispatch, forward."""
         if ledger is None:
             return self._answer_locally(
                 message,
@@ -524,24 +580,22 @@ class RuntimeSession:
     async def _run_approval_flow(
         self, ledger: ApprovalLedger, message: JsonRpcMessage, tool_name: str
     ) -> None:
-        params = message.params if isinstance(message.params, dict) else {}
-        arguments = params.get("arguments", {})
-        if not isinstance(arguments, dict):
-            await self._answer_locally(
-                message,
-                make_error_response(
-                    message.id, JSONRPC_INVALID_PARAMS, "tools/call arguments must be a JSON object"
-                ),
-            )
+        arguments = self._tool_arguments(message)
+        if arguments is None:
+            await self._answer_locally(message, self._invalid_arguments(message))
             return
         try:
             args_jcs_sha256 = jcs_sha256(arguments)
         except Exception:
+            await self._answer_locally(message, self._invalid_arguments(message, "cannot be canonicalized"))
+            return
+
+        # First UNKNOWN gate: never bother a human with a call that is blocked anyway
+        # (SPEC-v0.2 §5.1 step 4; the second gate is the dispatch transaction itself).
+        blockers = ledger.unknown_blockers(self.server_name, tool_name, args_jcs_sha256)
+        if blockers:
             await self._answer_locally(
-                message,
-                make_error_response(
-                    message.id, JSONRPC_INVALID_PARAMS, "tools/call arguments cannot be canonicalized"
-                ),
+                message, execution_unknown_error(message.id, exec_id=blockers[0]["exec_id"])
             )
             return
 
@@ -624,8 +678,19 @@ class RuntimeSession:
                 ),
             )
             return
-        if not ledger.consume_approval(approval_id):
-            await self._fail_preparation(ledger, exec_id, tool_name, approval_id, "consume_failed")
+
+        # Second UNKNOWN gate + DISPATCHED + CONSUME, one transaction; only a commit
+        # lets the frame reach the upstream (SPEC-v0.2 §6.1).
+        try:
+            exec_id, blocked_by = ledger.dispatch_execution(
+                session_id=self._session_id,
+                server_name=self.server_name,
+                tool_name=tool_name,
+                args_jcs_sha256=args_jcs_sha256,
+                exec_id=exec_id,
+                approval_id=approval_id,
+            )
+        except ApprovalRaceLostError:
             await self._answer_locally(
                 message,
                 self._denied(
@@ -635,12 +700,22 @@ class RuntimeSession:
                 ),
             )
             return
+        if blocked_by is not None:
+            await self._fail_preparation(
+                ledger, exec_id, tool_name, approval_id, "unknown_gate", error_code=-32010
+            )
+            await self._answer_locally(
+                message, execution_unknown_error(message.id, exec_id=blocked_by)
+            )
+            return
 
+        self._inflight[message.id] = (exec_id, tool_name)
         self._audit("APPROVAL_CONSUMED", approval_id=approval_id, tool=tool_name)
         self._audit(
             "TOOL_CALL_ALLOWED", outcome=OUTCOME_ALLOWED, method=message.method, tool=tool_name
         )
         if self._forward_client is None:
+            self._inflight.pop(message.id, None)
             await self._fail_preparation(ledger, exec_id, tool_name, approval_id, "no_forwarder")
             await self._answer_locally(
                 message,
@@ -690,10 +765,12 @@ class RuntimeSession:
         tool_name: str,
         approval_id: str,
         reason: str,
+        error_code: int | None = None,
     ) -> None:
         """Close the ledger's PREPARED record and audit the refusal (names only)."""
+        code = int(DrongoErrorCode.APPROVAL_DENIED) if error_code is None else error_code
         try:
-            ledger.fail_prepared_execution(exec_id, error_code=int(DrongoErrorCode.APPROVAL_DENIED))
+            ledger.fail_prepared_execution(exec_id, error_code=code)
         except Exception as exc:
             self._audit(
                 "APPROVAL_LEDGER_ERROR", outcome=OUTCOME_DENIED, approval_id=approval_id,
@@ -707,6 +784,60 @@ class RuntimeSession:
             tool=tool_name,
             reason=reason,
         )
+
+    def on_client_response(
+        self, client_id: Any, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Close the dispatch ledger for a finished `tools/call` and scrub injected
+        secrets from the response before the bridge writes it to the client
+        (SPEC-v0.2 §6.2, §7). Always returns the payload to write."""
+        inflight = self._inflight.pop(client_id, None)
+        ledger = self._store if isinstance(self._store, ApprovalLedger) else None
+        if inflight is not None and ledger is not None:
+            exec_id, tool_name = inflight
+            error = payload.get("error")
+            state = "FAILED" if error is not None else "COMPLETED"
+            code = int(error["code"]) if isinstance(error, dict) and "code" in error else None
+            try:
+                ledger.finish_execution(exec_id, state=state, error_code=code)
+            except Exception as exc:
+                self._audit(
+                    "APPROVAL_LEDGER_ERROR", outcome=OUTCOME_DENIED, exec_id=exec_id,
+                    tool=tool_name, details={"cause": repr(exc)},
+                )
+        if not self._secrets:
+            return payload
+        try:
+            redacted = dict(payload)
+            total = 0
+            redactions: dict[str, int] = {}
+            for field in ("result", "error"):
+                if field in payload:
+                    new_value, hits = redact_secret_values(payload[field], self._secrets)
+                    if hits:
+                        redacted[field] = new_value
+                        redactions.update(hits)
+                        total += sum(hits.values())
+            if total:
+                # "KEY=count" strings: the audit sink's key-based redaction would mask a
+                # credential-shaped dict key, and the audit contract wants names + counts
+                # (SPEC-v0.2 §7) -- a list carries both without tripping it.
+                self._audit(
+                    "EGRESS_REDACTED",
+                    outcome=OUTCOME_DENIED,
+                    redactions=[f"{key}={count}" for key, count in sorted(redactions.items())],
+                    total=total,
+                )
+            return redacted
+        except Exception as exc:
+            # Never let a redaction failure leak secrets: the client gets an internal
+            # error instead of the upstream content.
+            self._audit(
+                "EGRESS_REDACTION_FAILED", outcome=OUTCOME_DENIED, details={"cause": repr(exc)}
+            )
+            return make_error_response(
+                client_id, JSONRPC_INTERNAL_ERROR, "Response redaction failed"
+            )
 
     def _cancel_approvals(self, reason: str) -> None:
         """Void this session's unconsumed approvals because verification state changed or

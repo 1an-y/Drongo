@@ -14,7 +14,7 @@ from typing import Iterator
 
 import pytest
 
-from drongo.storage import SQLiteWALStateStore, StateStoreError
+from drongo.storage import ApprovalRaceLostError, SQLiteWALStateStore, StateStoreError, SyncUsageError
 from drongo.storage.state import StateTransition, VerificationRecord
 
 FUTURE = "2099-01-01T00:00:00.000000Z"
@@ -539,3 +539,73 @@ def test_the_ledger_rows_are_plain_json(store: SQLiteWALStateStore) -> None:
     store.record_direct_dispatch("e1", session_id=session, server_name="mock", tool_name="write_file", args_jcs_sha256=ARGS_HASH)
     for record in store.list_executions() + store.list_approvals() + store.list_sessions():
         assert json.dumps(record)  # every column is JSON-serialisable data, ready for --json output
+
+
+# -- the pre-dispatch transaction (SPEC-v0.2 §6.1) ------------------------------------------
+
+
+def test_dispatch_inserts_a_dispatched_record_for_an_allow_call(store: SQLiteWALStateStore) -> None:
+    session = _session(store)
+
+    exec_id, blocked_by = store.dispatch_execution(
+        session_id=session, server_name="mock", tool_name="read_file", args_jcs_sha256=ARGS_HASH
+    )
+
+    assert blocked_by is None and exec_id
+    record = store.get_execution(exec_id)
+    assert (record["state"], record["session_id"], record["dispatched_at"]) == (
+        "DISPATCHED", session, record["dispatched_at"],
+    )
+    assert record["dispatched_at"] is not None
+
+
+def test_dispatch_advance_an_approved_preparation_atomically(store: SQLiteWALStateStore) -> None:
+    session = _session(store)
+    _approval(store, session, "a1")
+    store.decide_approval("a1", status="APPROVED", decided_by="cli")
+    store.record_execution("e1", session_id=session, server_name="mock", tool_name="write_file", args_jcs_sha256=ARGS_HASH, approval_id="a1")
+
+    exec_id, blocked_by = store.dispatch_execution(
+        session_id=session, server_name="mock", tool_name="write_file",
+        args_jcs_sha256=ARGS_HASH, exec_id="e1", approval_id="a1",
+    )
+
+    assert (exec_id, blocked_by) == ("e1", None)
+    assert store.get_execution("e1")["state"] == "DISPATCHED"
+    assert store.get_approval("a1")["status"] == "CONSUMED"
+
+
+def test_dispatch_refuses_when_the_approval_lost_the_race(store: SQLiteWALStateStore) -> None:
+    session = _session(store)
+    _approval(store, session, "a1")
+    store.decide_approval("a1", status="DENIED", decided_by="cli")
+    store.record_execution("e1", session_id=session, server_name="mock", tool_name="write_file", args_jcs_sha256=ARGS_HASH, approval_id="a1")
+
+    with pytest.raises(ApprovalRaceLostError, match="no longer APPROVED"):
+        store.dispatch_execution(
+            session_id=session, server_name="mock", tool_name="write_file",
+            args_jcs_sha256=ARGS_HASH, exec_id="e1", approval_id="a1",
+        )
+    assert store.get_execution("e1")["state"] == "PREPARED"  # nothing moved
+
+
+def test_dispatch_without_session_or_exec_id_is_a_usage_error(store: SQLiteWALStateStore) -> None:
+    with pytest.raises(SyncUsageError, match="session's id"):
+        store.dispatch_execution(server_name="mock", tool_name="read_file", args_jcs_sha256=ARGS_HASH)
+
+
+def test_dispatch_returns_the_blocking_unknown_record(store: SQLiteWALStateStore, dead_pid: int) -> None:
+    session = _session(store)
+    doomed = SQLiteWALStateStore(store.state_dir, pid=dead_pid)
+    dead = doomed.open_session("mock", profile="default", mode="live").session_id
+    doomed.record_direct_dispatch("stuck", session_id=dead, server_name="mock", tool_name="read_file", args_jcs_sha256=ARGS_HASH)
+    doomed.close()
+    store.sweep(now=NOW)  # stuck -> UNKNOWN
+
+    assigned, blocked_by = store.dispatch_execution(
+        session_id=session, server_name="mock", tool_name="read_file", args_jcs_sha256=ARGS_HASH
+    )
+
+    assert blocked_by == "stuck"
+    records = {record["exec_id"]: record["state"] for record in store.list_executions()}
+    assert records == {"stuck": "UNKNOWN"}  # the refused call left no record behind

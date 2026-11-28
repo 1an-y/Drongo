@@ -2,6 +2,7 @@
 
 from drongo.protocol.errors import (
     approval_error,
+    execution_unknown_error,
     JSONRPC_INTERNAL_ERROR,
     JSONRPC_INVALID_PARAMS,
     JSONRPC_INVALID_REQUEST,
@@ -84,6 +85,7 @@ __all__ = [
     "is_supported_protocol_version",
     "is_valid_jsonrpc_id",
     "approval_error",
+    "execution_unknown_error",
     "lock_drift_error",
     "lock_missing_error",
     "make_error_response",

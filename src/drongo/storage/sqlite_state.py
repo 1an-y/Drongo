@@ -135,6 +135,16 @@ class StateStoreError(Exception):
     """
 
 
+class ApprovalRaceLostError(StateStoreError):
+    """The pre-dispatch transaction lost the `APPROVED -> CONSUMED` race: the approval
+    was decided (or voided) by someone else between the runtime's recheck and the
+    dispatch, so the call must not be forwarded."""
+
+
+class SyncUsageError(StateStoreError):
+    """A store method was called with an argument combination it cannot serve."""
+
+
 def _pid_alive(pid: int) -> bool:
     """True when a process with `pid` exists.
 
@@ -698,6 +708,78 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
                     (error_code, moment, exec_id),
                 )
         return cursor.rowcount > 0
+
+    def dispatch_execution(
+        self,
+        *,
+        session_id: str | None = None,
+        server_name: str,
+        tool_name: str,
+        args_jcs_sha256: str,
+        exec_id: str | None = None,
+        approval_id: str | None = None,
+        dispatched_at: str | None = None,
+    ) -> tuple[str, str | None]:
+        """The pre-dispatch transaction of SPEC-v0.2 §6.1, atomically:
+
+        1. re-check that no unresolved `UNKNOWN` record exists for this exact call;
+        2. put the execution into `DISPATCHED` (inserting a fresh record for an ALLOW
+           call without one -- `session_id` names the dispatching session -- or
+           advancing the approval's `PREPARED` record);
+        3. when the call carries an approval, CAS it `APPROVED -> CONSUMED`.
+
+        Returns `(exec_id, None)` once the transaction has committed -- only then may the
+        frame be written to the upstream -- or `(assigned_exec_id, blocking_exec_id)` when
+        the UNKNOWN gate refused (nothing was written; the caller answers -32010). Raises
+        `ApprovalRaceLostError` when the approval's consume CAS loses.
+        """
+        moment = dispatched_at or _utc_now()
+        with self._translated():
+            with self._immediate() as conn:
+                blocker = conn.execute(
+                    "SELECT exec_id FROM tool_executions WHERE server_name = ? AND tool_name = ? "
+                    "AND args_jcs_sha256 = ? AND state = 'UNKNOWN' ORDER BY rowid LIMIT 1",
+                    (server_name, tool_name, args_jcs_sha256),
+                ).fetchone()
+                if blocker is not None:
+                    return exec_id or uuid.uuid4().hex, blocker[0]
+                if exec_id is None:
+                    if session_id is None:
+                        raise SyncUsageError(
+                            "An ALLOW dispatch needs the dispatching session's id."
+                        )
+                    exec_id = uuid.uuid4().hex
+                    conn.execute(
+                        "INSERT INTO tool_executions (exec_id, session_id, approval_id, "
+                        "server_name, tool_name, args_jcs_sha256, state, dispatched_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, 'DISPATCHED', ?)",
+                        (
+                            exec_id, session_id, approval_id,
+                            server_name, tool_name, args_jcs_sha256, moment,
+                        ),
+                    )
+                else:
+                    cursor = conn.execute(
+                        "UPDATE tool_executions SET state = 'DISPATCHED', dispatched_at = ? "
+                        "WHERE exec_id = ? AND state = 'PREPARED'",
+                        (moment, exec_id),
+                    )
+                    if cursor.rowcount == 0:
+                        raise ApprovalRaceLostError(
+                            f"execution '{exec_id}' is no longer PREPARED; refusing to dispatch"
+                        )
+                if approval_id is not None:
+                    cursor = conn.execute(
+                        "UPDATE approvals SET status = 'CONSUMED', decided_at = ?, "
+                        "decided_by = 'runtime', decision_reason = 'dispatched' "
+                        "WHERE approval_id = ? AND status = 'APPROVED'",
+                        (moment, approval_id),
+                    )
+                    if cursor.rowcount == 0:
+                        raise ApprovalRaceLostError(
+                            f"approval '{approval_id}' is no longer APPROVED; refusing to dispatch"
+                        )
+        return exec_id, None
 
     def resolve_execution(self, exec_id: str, *, note: str, resolved_at: str | None = None) -> bool:
         """CAS `UNKNOWN -> RESOLVED` with the human's verification note; False otherwise."""

@@ -25,8 +25,10 @@ from drongo.storage.redact import (
 from drongo.storage.sqlite_state import (
     HEARTBEAT_INTERVAL_S,
     STATE_DB_FILENAME,
+    ApprovalRaceLostError,
     SQLiteWALStateStore,
     StateStoreError,
+    SyncUsageError,
 )
 from drongo.storage.state import (
     ApprovalLedger,
@@ -54,11 +56,13 @@ __all__ = [
     "HEARTBEAT_INTERVAL_S",
     "REDACTED",
     "READY_STATE",
+    "ApprovalRaceLostError",
     "SessionRecord",
     "SQLiteWALStateStore",
     "STATE_DB_FILENAME",
     "StateStore",
     "StateStoreError",
+    "SyncUsageError",
     "StateTransition",
     "VerificationRecord",
     "is_sensitive_key",

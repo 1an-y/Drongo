@@ -423,6 +423,17 @@ async def _run_server(raw_args: argparse.Namespace) -> int:
         if method == "tools/call":
             tool_name = params.get("name", "")
             tool_args = params.get("arguments", {})
+            # Behavior switch for redaction tests: the "error" carries whatever text the
+            # test planted (e.g. an injected secret and its encodings).
+            if getattr(args, "error_text", None):
+                await send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32000, "message": str(args.error_text)},
+                    }
+                )
+                return
             if tool_name == "echo_env" and args.echo_env:
                 await send(
                     {

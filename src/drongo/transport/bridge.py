@@ -46,6 +46,14 @@ class BridgeInterceptor(Protocol):
         self, message: JsonRpcMessage
     ) -> Mapping[str, Any] | Awaitable[None] | None: ...
 
+    def on_client_response(
+        self, client_id: Any, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Close the dispatch ledger and redact injected secrets from a `tools/call`
+        response before it reaches the client; returns the payload to write
+        (SPEC-v0.2 §6.2, §7)."""
+        ...
+
     def on_handshake_complete(self, result: Mapping[str, Any]) -> None: ...
 
     def on_handshake_rejected(self, version: Any) -> None: ...
@@ -348,6 +356,19 @@ class StdioProtocolBridge:
                         continue
 
                     payload = self.registry.restore_client_response(msg, entry)
+                    if entry.method == "tools/call" and self._interceptor is not None:
+                        # Ledger close-out and egress redaction; a hook failure is
+                        # fail-closed -- the client gets an internal error instead of a
+                        # response that might carry unmasked secrets (SPEC-v0.2 §7).
+                        try:
+                            payload = self._interceptor.on_client_response(entry.client_id, payload)
+                        except Exception as exc:
+                            write_diagnostic(
+                                f"tools/call response hook failed: {exc!r}", stderr=self._stderr
+                            )
+                            payload = make_error_response(
+                                entry.client_id, JSONRPC_INTERNAL_ERROR, "Response post-processing failed"
+                            )
                     await self.client_writer.write_message(payload)
                     continue
 
