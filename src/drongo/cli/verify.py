@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import sys
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 from drongo.cli.probe import ProbeFailureError, probe_server
@@ -120,47 +121,40 @@ def run_verify(
             continue
 
         if status.server.is_remote:
-            # Remote upstreams have no local executable, so the offline L1/L2 check
-            # above is the whole offline story; probing lands in M13 (SPEC-v0.3 §2.6).
-            if not offline:
-                detail = (
-                    f"Server '{name}' uses remote transport "
-                    f"'{status.server.transport}'; 'drongo verify' cannot probe remote "
-                    "upstreams yet (the remote data plane lands in M13); refusing to "
-                    "continue (fail-closed)."
-                )
-                print(f"  L3 tools / L4 capabilities: PROBE FAILED - {detail}")
-                probe_failures.append((name, ConfigError(detail)))
-            continue
-
-        local_status = evaluate_local_exec(status, lookup_local_exec_pin(state_dir, name))
-        if local_status.state == STATE_DRIFT:
-            print(
-                f"  Local exec: DRIFT - {local_status.detail}; if this change is "
-                f"intentional run 'drongo trust server {name}' to re-pin"
-            )
-            drifted_layers += 1
-            # Never execute a binary that no longer matches its pin.
-            continue
-
-        if (
-            local_status.state == STATE_UNVERIFIED
-            and trust_local_exec
-            and status.local is not None
-        ):
-            print(
-                "  Local exec: UNPINNED - will be recorded by --trust-local-exec "
-                "if verification passes"
-            )
-            to_pin.append((name, status.local))
+            # Remote upstreams have no local executable: the offline L1/L2 check above
+            # (with its TLS channel evidence) is the whole offline story, and the
+            # local-exec pin / binary digests do not apply (SPEC-v0.3 §2.4).
+            if offline:
+                continue
         else:
-            label = "UNVERIFIED" if local_status.state == STATE_UNVERIFIED else "OK"
-            print(f"  Local exec: {label} - {local_status.detail}")
-            if local_status.state == STATE_UNVERIFIED:
-                unverified_layers += 1
+            local_status = evaluate_local_exec(status, lookup_local_exec_pin(state_dir, name))
+            if local_status.state == STATE_DRIFT:
+                print(
+                    f"  Local exec: DRIFT - {local_status.detail}; if this change is "
+                    f"intentional run 'drongo trust server {name}' to re-pin"
+                )
+                drifted_layers += 1
+                # Never execute a binary that no longer matches its pin.
+                continue
 
-        if offline:
-            continue
+            if (
+                local_status.state == STATE_UNVERIFIED
+                and trust_local_exec
+                and status.local is not None
+            ):
+                print(
+                    "  Local exec: UNPINNED - will be recorded by --trust-local-exec "
+                    "if verification passes"
+                )
+                to_pin.append((name, status.local))
+            else:
+                label = "UNVERIFIED" if local_status.state == STATE_UNVERIFIED else "OK"
+                print(f"  Local exec: {label} - {local_status.detail}")
+                if local_status.state == STATE_UNVERIFIED:
+                    unverified_layers += 1
+
+            if offline:
+                continue
 
         # Formal gate before the spawn; at this point L1 equals the lock entry.
         authorize_probe(
@@ -183,9 +177,14 @@ def run_verify(
             probe_failures.append((name, exc))
             continue
 
+        observed_l2 = (
+            replace(status.l2, server_info=result.server_info)
+            if result.server_info is not None
+            else status.l2
+        )
         observed = build_lock_entry(
             l1_launch_hash=status.l1_launch_hash,
-            l2=status.l2,
+            l2=observed_l2,
             protocol_version=result.protocol_version,
             capabilities=result.capabilities,
             tools=result.tools,

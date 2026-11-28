@@ -21,12 +21,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from drongo.cli.servers import (
-    ServerStatus,
-    compute_server_status,
-    evaluate_local_exec,
-    require_stdio_transport,
-)
+from drongo.cli.servers import ServerStatus, compute_server_status, evaluate_local_exec
 from drongo.config import (
     EXIT_CONFIG_ERROR,
     EXIT_OK,
@@ -66,6 +61,7 @@ from drongo.storage import (
     StateStoreError,
 )
 from drongo.transport import (
+    RemoteUpstream,
     StdioFrameReader,
     StdioFrameWriter,
     StdioProtocolBridge,
@@ -73,6 +69,7 @@ from drongo.transport import (
     open_stdio_streams,
     write_diagnostic,
 )
+from drongo.cli.probe import build_remote_endpoint
 
 
 def offline_drift_details(
@@ -85,7 +82,8 @@ def offline_drift_details(
     """Everything the offline gate checks before an upstream may be started.
 
     L1/L2 config drift, an artifact digest that does not describe the local executable,
-    and local-exec pin drift or a missing pin (no silent TOFU).
+    and local-exec pin drift or a missing pin (no silent TOFU). Remote upstreams have
+    no local executable, so only the L1/L2 (incl. TLS channel evidence) story applies.
     """
     details = [
         f"{drift.layer}: {drift.detail}"
@@ -93,6 +91,9 @@ def offline_drift_details(
             locked, l1_launch_hash=status.l1_launch_hash, l2=status.l2.payload
         )
     ]
+    if status.server.is_remote:
+        return details
+
     digest_check = check_host_binary_digest(
         status.l2,
         host_platform=host_platform,
@@ -179,61 +180,80 @@ async def _run_live(
     client_writer: StdioFrameWriter,
     bridge_observer: Callable[[StdioProtocolBridge], None] | None = None,
 ) -> int:
-    """Start the (already trusted and pinned) upstream and run the guarded bridge."""
-    context = build_placeholder_context(cwd=cwd, env=env)
-    try:
-        # Secrets resolve here, right before this server is launched (missing -> Exit 3);
-        # the session holds them in memory only, so approvals can mask them in previews.
-        secrets = resolve_server_secrets(server, env=env)
-        managed = await spawn_stdio_process(
-            server.expand_command(context),
-            server.expand_args(context),
-            env_allowlist=server.env_allowlist,
-            env=server.expand_env(context),
-            secrets=secrets,
-            host_env=env,
-            cwd=cwd,
-        )
-    except OSError as exc:
-        raise ConfigError(
-            f"Cannot start upstream command '{server.command}' for server '{server.name}': {exc}"
-        ) from exc
+    """Start the (already trusted and verified) upstream and run the guarded bridge.
+
+    stdio servers spawn a scrubbed subprocess; remote upstreams connect over the
+    v0.3 HTTP/SSE transports (SPEC-v0.3 §2). Secrets resolve here, right before the
+    upstream starts (missing -> Exit 3); the session holds them in memory only.
+    """
+    secrets = resolve_server_secrets(server, env=env)
     session.set_secrets(secrets)
 
-    stderr_task = asyncio.create_task(drain_stderr(managed.stderr, stderr=sys.stderr))
-    bridge = StdioProtocolBridge(
-        client_reader=client_reader,
-        client_writer=client_writer,
-        upstream_reader=StdioFrameReader(managed.stdout),
-        upstream_writer=StdioFrameWriter(managed.stdin),
-        stderr=sys.stderr,
-        interceptor=session,
-    )
-    if bridge_observer is not None:
-        bridge_observer(bridge)
-
-    async def request_upstream(
-        method: str, params: dict[str, Any] | None, *, timeout_ms: int
-    ) -> Mapping[str, Any]:
-        message = await bridge.send_internal_request(
-            method, params, purpose="integrity-verification", timeout_ms=timeout_ms
+    remote: RemoteUpstream | None = None
+    stderr_task: asyncio.Task[None] | None = None
+    if server.is_remote:
+        remote = RemoteUpstream(
+            build_remote_endpoint(server, env=env, cwd=cwd),
+            stderr=sys.stderr,
         )
-        if message.error is not None:
-            raise UpstreamRequestError(
-                f"upstream answered '{method}' with error "
-                f"{message.error.get('code')}: {message.error.get('message')}"
+        await remote.connect()
+        upstream_reader = remote.frame_reader
+        upstream_writer = remote.frame_writer
+        reclaim_upstream = remote.aclose
+    else:
+        context = build_placeholder_context(cwd=cwd, env=env)
+        try:
+            managed = await spawn_stdio_process(
+                server.expand_command(context),
+                server.expand_args(context),
+                env_allowlist=server.env_allowlist,
+                env=server.expand_env(context),
+                secrets=secrets,
+                host_env=env,
+                cwd=cwd,
             )
-        if not isinstance(message.result, Mapping):
-            raise UpstreamRequestError(f"upstream '{method}' result must be a JSON object")
-        return message.result
+        except OSError as exc:
+            raise ConfigError(
+                f"Cannot start upstream command '{server.command}' for server '{server.name}': {exc}"
+            ) from exc
+        upstream_reader = StdioFrameReader(managed.stdout)
+        upstream_writer = StdioFrameWriter(managed.stdin)
+        reclaim_upstream = managed.terminate_process_group
+        stderr_task = asyncio.create_task(drain_stderr(managed.stderr, stderr=sys.stderr))
 
-    session.attach(
-        send_to_client=bridge.client_writer.write_message,
-        request_upstream=request_upstream,
-        reclaim_upstream=managed.terminate_process_group,
-        forward_client=bridge.forward_client_message,
-    )
     try:
+        bridge = StdioProtocolBridge(
+            client_reader=client_reader,
+            client_writer=client_writer,
+            upstream_reader=upstream_reader,
+            upstream_writer=upstream_writer,
+            stderr=sys.stderr,
+            interceptor=session,
+        )
+        if bridge_observer is not None:
+            bridge_observer(bridge)
+
+        async def request_upstream(
+            method: str, params: dict[str, Any] | None, *, timeout_ms: int
+        ) -> Mapping[str, Any]:
+            message = await bridge.send_internal_request(
+                method, params, purpose="integrity-verification", timeout_ms=timeout_ms
+            )
+            if message.error is not None:
+                raise UpstreamRequestError(
+                    f"upstream answered '{method}' with error "
+                    f"{message.error.get('code')}: {message.error.get('message')}"
+                )
+            if not isinstance(message.result, Mapping):
+                raise UpstreamRequestError(f"upstream '{method}' result must be a JSON object")
+            return message.result
+
+        session.attach(
+            send_to_client=bridge.client_writer.write_message,
+            request_upstream=request_upstream,
+            reclaim_upstream=reclaim_upstream,
+            forward_client=bridge.forward_client_message,
+        )
         with _graceful_termination() as stopped:
             signal_task = asyncio.create_task(_close_on_signal(stopped, bridge))
             try:
@@ -250,10 +270,16 @@ async def _run_live(
     finally:
         await session.close()
         await bridge.close()
-        stderr_task.cancel()
-        await asyncio.gather(stderr_task, return_exceptions=True)
-        # Two-stage process-group reclamation (SIGTERM -> 1s -> SIGKILL) on every exit path.
-        await managed.terminate_process_group()
+        if stderr_task is not None:
+            stderr_task.cancel()
+            await asyncio.gather(stderr_task, return_exceptions=True)
+        if remote is not None:
+            # Remote connection teardown (no process group to reclaim).
+            await remote.aclose()
+        else:
+            # Two-stage process-group reclamation (SIGTERM -> 1s -> SIGKILL) on
+            # every exit path.
+            await managed.terminate_process_group()
 
 
 async def _heartbeat_loop(store: SQLiteWALStateStore, session_id: str, stopped: asyncio.Event) -> None:
@@ -301,7 +327,6 @@ async def run_wrap(
             f"Server '{server_name}' is not defined in drongo.yaml; "
             f"defined servers: {sorted(config.servers)}."
         )
-    require_stdio_transport(config.servers[server_name], operation="drongo wrap")
     resolved = resolve_effective_policy(config, cwd=cwd, cli_profile=profile, env=env)
     mode, lock_entry, drift_details = decide_session(
         config=config,

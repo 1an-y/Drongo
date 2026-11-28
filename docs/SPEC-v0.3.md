@@ -89,16 +89,21 @@
 
 远程上游的非幂等调用与 `stdio` 完全同构：`DISPATCHED` 发前落盘 → 响应回包收口。**POST 已发出后**的网络超时、连接断开、SSE 流中断，**MUST** 保守保持 `DISPATCHED`，由崩溃清扫转 `UNKNOWN` 并以 `-32010` 阻断同参重试；**MUST NOT** 将“请求可能已到达远端”的不确定性降级为自动重试。
 
-### 2.6 过渡期 Fail-Closed 兜底（`M12` 实现）
+### 2.6 过渡期 Fail-Closed 兜底（`M12` 实现，`M13` 起退役）
+
+> **状态**：本节约束自 `M13` 起退役——远程数据面（`transport/remote_http.py`）已落地，
+> `wrap` / `lock` / `plan` / 在线 `verify` / `trust server` 对远程上游执行真实的在线探测与会话代理。
+> 保留本节条文作为 `M12` 过渡期行为的历史记录；其中「`--require-daemon` / `sync --endpoint` 传入即
+> Exit `3`」两条继续有效（`M14`/`M15` 落地）。
 
 在远程数据面（`M13`）落地前，以下运行路径遇到 `transport != "stdio"` 的 Server **MUST** 给出明确错误并拒绝执行，**MUST NOT** 静默忽略或落回 `stdio`：
 
-| 路径 | 行为 |
-| --- | --- |
-| `drongo wrap <server>`（含 `--standalone`） | Exit Code `3`，错误信息指明远程传输类型与“M13 落地” |
-| `drongo lock` / `drongo plan` 在线探测 / `drongo verify`（在线段） | 该 Server 记为失败，不启动任何网络连接：`lock` 聚合后返回 `3`；`plan` 该 Server 记 PROBE FAILED 并按 `v0.1` 探针失败契约返回 `4`（错误信息指明远程传输类型与“M13 落地”）；`verify` 在线段该 Server 记 PROBE FAILED 返回 `3` |
-| `drongo trust server <name>` | Exit Code `3`（探针授权对远程尚无意义，禁止登记无意义的本机执行体钉扎） |
-| `drongo verify --offline` / `drongo tokens` / `drongo sync` | 不受影响：离线 L1/L2 与锁文件流对远程 Server 正常工作（§8） |
+| 路径 | `M12` 行为（已退役） | `M13` 起实际行为 |
+| --- | --- | --- |
+| `drongo wrap <server>` | Exit Code `3`，错误信息指明远程传输类型与“M13 落地” | 端到端代理远程 MCP（FSM/策略/审批/台账/出口脱敏全管线） |
+| `drongo lock` / `drongo plan` 在线探测 / `drongo verify`（在线段） | 记失败不联网（`lock` 返回 `3`；`plan` 按探针失败契约返回 `4`；`verify` 返回 `3`） | 经 `remote_http` 完成握手、`server_info` 采集与全分页 `tools/list` L3 校验 |
+| `drongo trust server <name>` | Exit Code `3` | 授权远程探针；不登记本机执行体钉扎（无本地可执行体） |
+| `drongo verify --offline` / `drongo tokens` / `drongo sync` | 正常工作（§8） | 不变 |
 
 ---
 

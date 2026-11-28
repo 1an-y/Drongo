@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import sys
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 from drongo.cli.probe import ProbeFailureError, ProbeResult, probe_server
@@ -19,7 +20,6 @@ from drongo.cli.servers import (
     compute_server_status,
     evaluate_local_exec,
     print_warnings,
-    require_stdio_transport,
     worst_exit_code,
 )
 from drongo.config import (
@@ -61,7 +61,7 @@ def _print_locked_server(
     status: ServerStatus,
     entry: LockEntry,
     result: ProbeResult,
-    local_status: LocalExecStatus,
+    local_status: LocalExecStatus | None,
     *,
     digest_check: tuple[str, str] | None,
     pin_recorded: bool,
@@ -75,7 +75,9 @@ def _print_locked_server(
     advertised = sorted(capabilities) if capabilities else "none"
     print(f"  L4 protocol: {result.protocol_version}; capabilities: {advertised}")
     print(f"  Estimated Tool Definition Tokens: {entry.estimated_tool_def_tokens}")
-    if local_status.state == STATE_OK:
+    if local_status is None:
+        print("  Local exec pin: not applicable (remote transport)")
+    elif local_status.state == STATE_OK:
         print(f"  Local exec pin: OK ({local_status.detail})")
     elif pin_recorded:
         local = status.local
@@ -111,28 +113,6 @@ def run_lock(
     locked_servers = dict(existing.servers) if existing is not None else {}
     statuses = [compute_server_status(config.servers[name], env=env, cwd=cwd) for name in target_names]
 
-    # Transition-period guard (SPEC-v0.3 §2.6): remote upstreams cannot be probed
-    # before M13. Record them as failures here so neither the trust gate nor a
-    # subprocess is ever reached for them.
-    remote_failures: list[tuple[str, BaseException]] = []
-    probeable: list[ServerStatus] = []
-    for status in statuses:
-        if status.server.is_remote:
-            remote_failures.append(
-                (
-                    status.server.name,
-                    ConfigError(
-                        f"Server '{status.server.name}' uses remote transport "
-                        f"'{status.server.transport}'; 'drongo lock' cannot probe remote "
-                        "upstreams yet (the remote data plane lands in M13); refusing to "
-                        "continue (fail-closed)."
-                    ),
-                )
-            )
-        else:
-            probeable.append(status)
-    statuses = probeable
-
     # Trust gate for every target before a single upstream process is started (Exit 6).
     for status in statuses:
         locked_entry = locked_servers.get(status.server.name)
@@ -159,15 +139,21 @@ def run_lock(
     host_platform = host_platform_key()
     for status in statuses:
         name = status.server.name
-        local_status = evaluate_local_exec(status, lookup_local_exec_pin(state_dir, name))
-        digest_check = check_host_binary_digest(
-            status.l2,
-            host_platform=host_platform,
-            local_sha256=status.local.sha256 if status.local is not None else None,
-            local_error=status.local_error,
-        )
+        if status.server.is_remote:
+            # Remote upstreams (SPEC-v0.3 §2.4): no local executable, so the local-exec
+            # pin and binary digests do not apply; only the L2 channel evidence does.
+            local_status = None
+            digest_check = None
+        else:
+            local_status = evaluate_local_exec(status, lookup_local_exec_pin(state_dir, name))
+            digest_check = check_host_binary_digest(
+                status.l2,
+                host_platform=host_platform,
+                local_sha256=status.local.sha256 if status.local is not None else None,
+                local_error=status.local_error,
+            )
         try:
-            if local_status.state == STATE_DRIFT:
+            if local_status is not None and local_status.state == STATE_DRIFT:
                 raise LocalExecDriftError(
                     f"{local_status.detail}; if this change is intentional run "
                     f"'drongo trust server {name}' to re-pin"
@@ -195,22 +181,30 @@ def run_lock(
             failures.append((name, exc))
             continue
 
+        # The upstream-declared serverInfo from the probe becomes remote channel
+        # evidence in the L2 record (SPEC-v0.3 §8); stdio probes report None.
+        entry_l2 = (
+            replace(status.l2, server_info=result.server_info)
+            if result.server_info is not None
+            else status.l2
+        )
         entry = build_lock_entry(
             l1_launch_hash=status.l1_launch_hash,
-            l2=status.l2,
+            l2=entry_l2,
             protocol_version=result.protocol_version,
             capabilities=result.capabilities,
             tools=result.tools,
         )
         locked_servers[name] = entry
         locked_now.append(name)
-        if local_status.state == STATE_UNVERIFIED:
+        if local_status is not None and local_status.state == STATE_UNVERIFIED:
             unpinned.append(name)
         # --trust-new is the explicit consent that records a missing pin; an existing
         # mismatching pin is drift (above) and is only re-pinned by `drongo trust server`.
         # (A pin can only be taken when the executable could actually be fingerprinted.)
         pin_recorded = (
             trust_new
+            and local_status is not None
             and local_status.state == STATE_UNVERIFIED
             and status.local is not None
         )
@@ -245,13 +239,12 @@ def run_lock(
             file=sys.stderr,
         )
 
-    failures = remote_failures + failures
+    failures = list(failures)
     if failures:
         for name, exc in failures:
             print(f"drongo: error: server '{name}' was not locked: {exc}", file=sys.stderr)
         print(
-            f"drongo lock: {len(failures)} of {len(remote_failures) + len(statuses)} "
-            "server(s) failed",
+            f"drongo lock: {len(failures)} of {len(statuses)} server(s) failed",
             file=sys.stderr,
         )
         return worst_exit_code([exc for _, exc in failures], _PER_SERVER_FAILURE_ORDER)

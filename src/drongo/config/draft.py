@@ -80,10 +80,10 @@ def draft_servers(entries: Mapping[str, Any]) -> tuple[dict[str, dict[str, Any]]
         where = f"MCP entry '{key}'"
         if not isinstance(entry, Mapping):
             raise ConfigError(f"{where} is not an object; nothing was imported.")
-        if "command" not in entry:
+        if "command" not in entry and "url" not in entry:
             notes.append(
-                f"{where} was left out: it launches no command "
-                "(remote transports are not supported in v0.1)"
+                f"{where} was left out: it has neither a 'command' (stdio) nor a 'url' "
+                "(remote); nothing was imported."
             )
             continue
         name = server_name(key)
@@ -98,44 +98,110 @@ def draft_servers(entries: Mapping[str, Any]) -> tuple[dict[str, dict[str, Any]]
         args = entry.get("args", [])
         if not isinstance(args, list):
             raise ConfigError(f"{where}: 'args' must be an array; nothing was imported.")
-        server: dict[str, Any] = {
-            "transport": "stdio",
-            "command": _text(entry["command"], f"{where}: 'command'"),
-            "args": [_text(arg, f"{where}: 'args' item") for arg in args],
-        }
-        if not server["command"]:
-            raise ConfigError(f"{where}: 'command' is empty; nothing was imported.")
-
-        variables = entry.get("env")
-        if variables:
-            if not isinstance(variables, Mapping):
-                raise ConfigError(f"{where}: 'env' must be an object; nothing was imported.")
-            # The variable keeps its name as the target key; the reference is what the
-            # user has to export. The value itself is never copied.
-            server["secrets"] = {
-                str(variable): env_reference(name, str(variable)) for variable in sorted(variables)
-            }
-        named = entry.get("env_vars")
-        if named:
-            if not isinstance(named, list) or not all(isinstance(item, str) for item in named):
-                raise ConfigError(f"{where}: 'env_vars' must be an array of names; nothing was imported.")
-            server["env_allowlist"] = sorted(set(named))
-        headers = entry.get("headers")
-        if headers:
-            if not isinstance(headers, Mapping):
-                raise ConfigError(f"{where}: 'headers' must be an object; nothing was imported.")
-            secrets = server.setdefault("secrets", {})
-            for header in sorted(headers):
-                if header in secrets:
-                    raise ConfigError(f"{where}: '{header}' occurs in both env and headers.")
-                secrets[header] = env_reference(name, header)
-            notes.append(f"{where}: header values were converted to secret environment references")
-        references = list(server.get("secrets", {}).values())
-        if len(references) != len(set(references)):
-            raise ConfigError(f"{where}: multiple secret keys normalize to the same environment reference.")
+        if "command" not in entry:
+            server = _draft_remote_server(name, entry, where, notes)
+        else:
+            server = _draft_stdio_server(name, entry, where, notes)
+        if "secrets" in server:
+            references = list(server["secrets"].values())
+            if len(references) != len(set(references)):
+                raise ConfigError(
+                    f"{where}: multiple secret keys normalize to the same environment reference."
+                )
         server["integrity"] = {"guarantee": "dev_unpinned"}
         drafts[name] = server
     return drafts, notes
+
+
+_REMOTE_TYPE_TO_TRANSPORT: dict[str, str] = {"http": "streamable_http", "sse": "sse", "streamable_http": "streamable_http"}
+
+
+def _draft_remote_server(
+    name: str, entry: Mapping[str, Any], where: str, notes: list[str]
+) -> dict[str, Any]:
+    """A remote MCP entry (no command, a URL) as a drongo.yaml server draft (SPEC-v0.3 §2).
+
+    Every header the entry carried — including any plaintext auth header — becomes a
+    secret environment reference; the value itself is dropped and never echoed back.
+    """
+    url = _text(entry.get("url"), f"{where}: 'url'").strip()
+    if not url:
+        raise ConfigError(f"{where}: 'url' is empty; nothing was imported.")
+    entry_type = entry.get("type")
+    if entry_type is None:
+        transport = "streamable_http"
+        notes.append(
+            f"{where}: no 'type' given; imported as 'streamable_http' (MCP's preferred remote transport)"
+        )
+    else:
+        transport = _REMOTE_TYPE_TO_TRANSPORT.get(str(entry_type))
+        if transport is None:
+            raise ConfigError(
+                f"{where}: 'type' must be one of {sorted(_REMOTE_TYPE_TO_TRANSPORT)} "
+                f"for a URL entry, got {entry_type!r}; nothing was imported."
+            )
+    server: dict[str, Any] = {"transport": transport, "url": url}
+
+    variables = entry.get("env")
+    if variables:
+        # A URL entry has no child process to receive environment variables; anything
+        # the entry declares there cannot be applied and is reported, not silently dropped.
+        raise ConfigError(
+            f"{where}: a remote (URL) entry cannot carry 'env' variables; move them into "
+            "'headers' or drop them. Nothing was imported."
+        )
+
+    headers = entry.get("headers")
+    if headers:
+        if not isinstance(headers, Mapping):
+            raise ConfigError(f"{where}: 'headers' must be an object; nothing was imported.")
+        secrets: dict[str, str] = {}
+        for header in sorted(headers):
+            value = _text(headers[header], f"{where}: 'headers.{header}'")
+            if not value:
+                raise ConfigError(f"{where}: 'headers.{header}' is empty; nothing was imported.")
+            secrets[header] = env_reference(name, header)
+        server["secrets"] = secrets
+        notes.append(f"{where}: header values were converted to secret environment references")
+    return server
+
+
+def _draft_stdio_server(
+    name: str, entry: Mapping[str, Any], where: str, notes: list[str]
+) -> dict[str, Any]:
+    server: dict[str, Any] = {
+        "transport": "stdio",
+        "command": _text(entry["command"], f"{where}: 'command'"),
+        "args": [_text(arg, f"{where}: 'args' item") for arg in entry.get("args", [])],
+    }
+    if not server["command"]:
+        raise ConfigError(f"{where}: 'command' is empty; nothing was imported.")
+
+    variables = entry.get("env")
+    if variables:
+        if not isinstance(variables, Mapping):
+            raise ConfigError(f"{where}: 'env' must be an object; nothing was imported.")
+        # The variable keeps its name as the target key; the reference is what the
+        # user has to export. The value itself is never copied.
+        server["secrets"] = {
+            str(variable): env_reference(name, str(variable)) for variable in sorted(variables)
+        }
+    named = entry.get("env_vars")
+    if named:
+        if not isinstance(named, list) or not all(isinstance(item, str) for item in named):
+            raise ConfigError(f"{where}: 'env_vars' must be an array of names; nothing was imported.")
+        server["env_allowlist"] = sorted(set(named))
+    headers = entry.get("headers")
+    if headers:
+        if not isinstance(headers, Mapping):
+            raise ConfigError(f"{where}: 'headers' must be an object; nothing was imported.")
+        secrets = server.setdefault("secrets", {})
+        for header in sorted(headers):
+            if header in secrets:
+                raise ConfigError(f"{where}: '{header}' occurs in both env and headers.")
+            secrets[header] = env_reference(name, header)
+        notes.append(f"{where}: header values were converted to secret environment references")
+    return server
 
 
 def secret_references(servers: Mapping[str, Mapping[str, Any]]) -> list[tuple[str, str, str]]:

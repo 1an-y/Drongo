@@ -41,6 +41,9 @@ def _raise_substantiated_pins(drafts: dict[str, dict[str, Any]]) -> list[str]:
     in the arguments; returns the servers that were raised."""
     raised: list[str] = []
     for name, server in drafts.items():
+        if "command" not in server:
+            # Remote drafts have no launch arguments to pin (SPEC-v0.3 §2.4).
+            continue
         for manager in _PACKAGE_MANAGERS:
             trial = ServerConfig(
                 name=name,

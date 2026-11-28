@@ -139,13 +139,25 @@ def test_import_leaves_managed_and_remote_entries_alone(sandbox: DrongoSandbox) 
     result = sandbox.run("import", "--client", "vscode")
 
     assert result.code == 0, result.err
+    # v0.3 (SPEC-v0.3 §2): URL entries now import as remote servers. Servers render in
+    # name order, so the remote block precedes tool-hub at the end of the draft.
     assert result.out.endswith(
-        'servers:\n  tool-hub:\n    transport: "stdio"\n    command: "uvx"\n    args: ["pkg"]\n'
-        '    integrity:\n      guarantee: "dev_unpinned"\n'
+        'servers:\n'
+        '  remote:\n'
+        '    transport: "streamable_http"\n'
+        '    url: "https://example.com/mcp"\n'
+        '    integrity:\n'
+        '      guarantee: "dev_unpinned"\n'
+        '  tool-hub:\n'
+        '    transport: "stdio"\n'
+        '    command: "uvx"\n'
+        '    args: ["pkg"]\n'
+        '    integrity:\n'
+        '      guarantee: "dev_unpinned"\n'
     )
     assert "['mock'] already launch 'drongo wrap'" in result.err
-    assert "'remote' was left out" in result.err and "'tool hub' is imported as server 'tool-hub'" in result.err
-    assert "export" not in result.err  # no env anywhere, so there is nothing to export
+    assert "'tool hub' is imported as server 'tool-hub'" in result.err
+    assert "export" not in result.err  # no env or headers anywhere: nothing to export
 
 
 @pytest.mark.parametrize(

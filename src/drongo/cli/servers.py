@@ -54,21 +54,6 @@ _UNPINNED_HINT = (
 )
 
 
-def require_stdio_transport(server: ServerConfig, *, operation: str) -> None:
-    """Transition-period guard (SPEC-v0.3 §2.6): refuse remote upstreams, never fall back.
-
-    The remote data plane (transport/remote_http.py) lands in M13; until then every
-    runtime path must fail closed with an explicit message instead of silently
-    ignoring the transport or degrading to stdio.
-    """
-    if server.is_remote:
-        raise ConfigError(
-            f"Server '{server.name}' uses remote transport '{server.transport}', but "
-            f"{operation} does not support remote upstreams yet (the remote data plane "
-            "lands in M13); refusing to continue (fail-closed)."
-        )
-
-
 @dataclass(frozen=True, slots=True)
 class ServerStatus:
     """Config-derived L1/L2 plus the on-disk identity of the local executable."""
@@ -179,15 +164,34 @@ def evaluate_local_exec(status: ServerStatus, pin: LocalExecPin | None) -> Local
 
 
 def run_trust_server(*, drongo_home: Path, state_dir: Path, env: Mapping[str, str] | None, server_name: str) -> int:
-    """`drongo trust server <name>`: record the current L1 hash and local-exec pin."""
+    """`drongo trust server <name>`: record the current L1 hash (and the local-exec pin
+    for stdio servers; remote upstreams have no local executable to pin)."""
     config = load_config(drongo_home / "drongo.yaml", env=env)
     if server_name not in config.servers:
         raise ConfigError(
             f"Unknown server '{server_name}'; defined servers: {sorted(config.servers)}."
         )
     server = config.servers[server_name]
-    require_stdio_transport(server, operation="drongo trust server")
     status = compute_server_status(server, env=env)
+
+    if server.is_remote:
+        # Remote upstreams (SPEC-v0.3 §2.4): trust authorizes probing; there is no
+        # local executable, so no local-exec pin and no TOFU fingerprint.
+        previous_hash = lookup_trusted_server_hash(state_dir, server_name)
+        if previous_hash is not None and previous_hash != status.l1_launch_hash:
+            print(
+                f"drongo: note: l1_launch_hash of server '{server_name}' changed: "
+                f"{previous_hash} -> {status.l1_launch_hash}",
+                file=sys.stderr,
+            )
+        l1_launch_hash = trust_server(
+            state_dir, server_name, config, l1_launch_hash=status.l1_launch_hash
+        )
+        print(f"Trusted server '{server_name}' ({l1_launch_hash})")
+        print(f"  L2 guarantee: {describe_l2(status.l2)}")
+        print("  Local exec pin: not applicable (remote transport)")
+        return EXIT_OK
+
     if status.local is None:
         raise ConfigError(
             f"Cannot record a local-exec pin for server '{server_name}': {status.local_error}"

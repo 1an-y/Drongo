@@ -95,16 +95,28 @@ def test_entries_that_launch_nothing_are_left_out_and_bad_ones_stop_the_import()
         {
             "remote": REMOTE,
             "local": {"command": "npx", "args": [], "headers": {"X-A": "1"}},
+            "mystery": {"neither": "command nor url"},
         }
     )
 
-    assert sorted(drafts) == ["local"]
+    # v0.3 (SPEC-v0.3 §2): URL entries import as remote servers; the plaintext
+    # Authorization header becomes a secret reference and the value is dropped.
+    assert sorted(drafts) == ["local", "remote"]
+    # Entries are processed in sorted key order: local, mystery, remote.
     assert notes == [
         "MCP entry 'local': header values were converted to secret environment references",
-        "MCP entry 'remote' was left out: it launches no command "
-        "(remote transports are not supported in v0.1)",
+        "MCP entry 'mystery' was left out: it has neither a 'command' (stdio) nor a "
+        "'url' (remote); nothing was imported.",
+        "MCP entry 'remote': header values were converted to secret environment references",
     ]
-    assert "example.com" not in json.dumps(drafts)
+    # Zero plaintext echo: the header value must not survive anywhere in the draft.
+    assert "Bearer x" not in json.dumps(drafts)
+    assert drafts["remote"] == {
+        "transport": "streamable_http",
+        "url": "https://example.com/mcp",
+        "secrets": {"Authorization": "env:REMOTE_AUTHORIZATION"},
+        "integrity": {"guarantee": "dev_unpinned"},
+    }
     assert drafts["local"]["secrets"] == {"X-A": "env:LOCAL_X_A"}
 
     for broken, message in (

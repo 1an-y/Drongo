@@ -12,13 +12,18 @@ import asyncio
 import math
 import sys
 import time
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
 
 from drongo import __version__
-from drongo.config import ServerConfig, build_placeholder_context, resolve_server_secrets
+from drongo.config import (
+    ServerConfig,
+    build_placeholder_context,
+    expand_placeholders,
+    resolve_server_secrets,
+)
 from drongo.config.errors import EXIT_PROBE_TIMEOUT
 from drongo.integrity import IntegrityError, collect_all_tools
 from drongo.process import (
@@ -39,7 +44,13 @@ from drongo.protocol import (
 )
 from drongo.protocol.errors import InvalidJsonRpcError, ProtocolError
 from drongo.protocol.jsonrpc import JsonRpcMessage
-from drongo.transport import StdioFrameReader, StdioFrameWriter, drain_stderr, write_diagnostic
+from drongo.transport import (
+    RemoteEndpoint,
+    StdioFrameReader,
+    StdioFrameWriter,
+    drain_stderr,
+    write_diagnostic,
+)
 
 # The probe always offers the newest whitelisted version; the server may negotiate down.
 REQUESTED_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[-1]
@@ -59,6 +70,9 @@ class ProbeResult:
     capabilities: dict[str, Any]
     tools: list[dict[str, Any]]
     pages: int
+    # v0.3: upstream-declared serverInfo captured from the initialize response;
+    # recorded as remote channel evidence in the lock's L2 payload (SPEC-v0.3 §8).
+    server_info: dict[str, str] | None = None
 
 
 class UpstreamProbe:
@@ -70,10 +84,14 @@ class UpstreamProbe:
         reader: StdioFrameReader,
         writer: StdioFrameWriter,
         stderr: TextIO | None = None,
+        transport_failure: Callable[[], Exception | None] | None = None,
     ) -> None:
         self._reader = reader
         self._writer = writer
         self._stderr = stderr
+        # Remote transports own their failure cause (redirect refusal, TLS fault,
+        # HTTP error); an EOF must surface that cause, not a generic close.
+        self._transport_failure = transport_failure
         self.registry = RequestRegistry()
         self._pump_task: asyncio.Task[None] | None = None
         self._failure: Exception | None = None
@@ -126,9 +144,12 @@ class UpstreamProbe:
         return message
 
     def _fail_pending(self, exc: Exception) -> None:
-        self._failure = exc
+        # Keep the FIRST failure: an EOF caused by a redirect refusal or TLS fault
+        # must not be re-labeled as a generic "closed its stdout".
+        if self._failure is None:
+            self._failure = exc
         self.registry.cancel_all_internal(
-            ProbeFailureError(f"upstream session failed: {exc}")
+            ProbeFailureError(f"upstream session failed: {self._failure}")
         )
 
     async def _pump(self) -> None:
@@ -145,6 +166,15 @@ class UpstreamProbe:
                     continue
 
                 if message is None:
+                    transport_failure = (
+                        self._transport_failure() if self._transport_failure else None
+                    )
+                    if transport_failure is not None:
+                        # The transport already recorded the true cause (redirect,
+                        # TLS fault, HTTP error); surface it instead of the plain EOF.
+                        raise ProbeFailureError(
+                            f"upstream session failed: {transport_failure}"
+                        )
                     raise ProbeFailureError(
                         "upstream closed its stdout before the probe completed"
                     )
@@ -196,6 +226,161 @@ async def probe_server(
     and shared by `initialize` and all tools/list pages. When it runs out the whole
     process group is reclaimed and ProcessTimeoutError (Exit Code 4) is raised.
     """
+    if server.is_remote:
+        return await _probe_remote_server(server, env=env, cwd=cwd, timeout_ms=timeout_ms)
+    return await _probe_stdio_server(server, env=env, cwd=cwd, timeout_ms=timeout_ms)
+
+
+def build_remote_endpoint(
+    server: ServerConfig,
+    *,
+    env: Mapping[str, str] | None,
+    cwd: Path | None = None,
+) -> RemoteEndpoint:
+    """Prepare the plain-value endpoint the remote transports consume.
+
+    transport/ must not import config/integrity (dependency DAG), so the URL is
+    normalized here (integrity), headers are placeholder-expanded here, and secrets
+    are resolved lazily here — the resolved values only ever live in memory.
+    """
+    from drongo.integrity import normalize_remote_url
+
+    context = build_placeholder_context(cwd=cwd, env=env)
+    headers = {
+        name: expand_placeholders(
+            value,
+            context,
+            field_name=f"servers.{server.name}.headers.{name}",
+        )
+        for name, value in server.headers.items()
+    }
+    ca_bundle = None
+    if server.ca_bundle is not None:
+        ca_bundle = expand_placeholders(
+            server.ca_bundle,
+            context,
+            field_name=f"servers.{server.name}.ca_bundle",
+        )
+    return RemoteEndpoint(
+        url=normalize_remote_url(server.url or ""),
+        transport=server.transport,
+        headers=headers,
+        secrets=resolve_server_secrets(server, env=env),
+        ca_bundle=ca_bundle,
+        tls_spki_sha256=server.tls_spki_sha256,
+    )
+
+
+async def _probe_remote_server(
+    server: ServerConfig,
+    *,
+    env: Mapping[str, str] | None,
+    cwd: Path | None = None,
+    timeout_ms: int,
+) -> ProbeResult:
+    """Probe a remote upstream over Streamable HTTP / legacy SSE (SPEC-v0.3 §2).
+
+    The probe budget is the same shared-deadline discipline as stdio: `initialize`
+    and every tools/list page share the remaining time; transport failures (redirect,
+    pin mismatch, HTTP errors) surface as ProbeFailureError (Exit Code 4).
+    """
+    from drongo.transport import RemoteTransportError, RemoteUpstream
+
+    endpoint = build_remote_endpoint(server, env=env, cwd=cwd)
+    upstream = RemoteUpstream(endpoint, stderr=sys.stderr)
+    try:
+        try:
+            await upstream.connect()
+        except RemoteTransportError as exc:
+            raise ProbeFailureError(
+                f"probe of server '{server.name}' failed: {exc}"
+            ) from exc
+        session = UpstreamProbe(
+            reader=upstream.frame_reader,
+            writer=upstream.frame_writer,
+            stderr=sys.stderr,
+            transport_failure=upstream.current_failure,
+        )
+        session.start()
+        try:
+            deadline = time.monotonic() + timeout_ms / 1000.0
+
+            def remaining_ms() -> int:
+                return max(0, math.ceil((deadline - time.monotonic()) * 1000.0))
+
+            async def fetch_page(cursor: str | None) -> Mapping[str, Any]:
+                params = {"cursor": cursor} if cursor is not None else None
+                return (await session.request("tools/list", params)).result
+
+            async def within_budget(awaitable: Awaitable[Any]) -> Any:
+                try:
+                    async with asyncio.timeout(remaining_ms() / 1000.0):
+                        return await awaitable
+                except TimeoutError:
+                    raise ProbeFailureError(
+                        f"probe of server '{server.name}' exceeded its total budget of "
+                        f"{timeout_ms} ms (shared by initialize and all tools/list pages)"
+                    ) from None
+
+            init_message = await within_budget(
+                session.request(
+                    "initialize",
+                    {
+                        "protocolVersion": REQUESTED_PROTOCOL_VERSION,
+                        "capabilities": {},
+                        "clientInfo": {"name": "drongo-probe", "version": __version__},
+                    },
+                )
+            )
+            init_result = init_message.result
+            if not isinstance(init_result, dict):
+                raise ProbeFailureError("upstream 'initialize' result must be a JSON object")
+            try:
+                prune_initialize_result(init_result)
+            except UnsupportedProtocolVersionError as exc:
+                raise ProbeFailureError(
+                    f"upstream negotiated MCP protocolVersion {exc.version!r}, which is "
+                    f"outside the whitelist {list(SUPPORTED_PROTOCOL_VERSIONS)}"
+                ) from exc
+            capabilities = init_result.get("capabilities")
+            if capabilities is None:
+                capabilities = {}
+            if not isinstance(capabilities, dict):
+                raise ProbeFailureError(
+                    "upstream 'initialize' result field 'capabilities' must be a JSON object"
+                )
+
+            await session.notify("notifications/initialized")
+            collection = await within_budget(collect_all_tools(fetch_page))
+            return ProbeResult(
+                protocol_version=init_result["protocolVersion"],
+                capabilities=capabilities,
+                tools=collection.tools,
+                pages=collection.pages,
+                server_info=_extract_server_info(init_result),
+            )
+        finally:
+            await session.close()
+    finally:
+        await upstream.aclose()
+
+
+def _extract_server_info(init_result: Mapping[str, Any]) -> dict[str, str] | None:
+    """The upstream-declared serverInfo, kept only as string name/version evidence."""
+    raw = init_result.get("serverInfo")
+    if not isinstance(raw, Mapping):
+        return None
+    info = {str(key): str(value) for key, value in raw.items()}
+    return info or None
+
+
+async def _probe_stdio_server(
+    server: ServerConfig,
+    *,
+    env: Mapping[str, str] | None,
+    cwd: Path | None = None,
+    timeout_ms: int,
+) -> ProbeResult:
     context = build_placeholder_context(cwd=cwd, env=env)
     command = server.expand_command(context)
     args = server.expand_args(context)

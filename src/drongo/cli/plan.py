@@ -22,7 +22,7 @@ import asyncio
 import json
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -174,6 +174,30 @@ def _assess_server(
         elif digest_state == STATE_UNVERIFIED:
             plan.unverified.append(f"L2 artifact digest: {digest_detail}")
 
+    if server.is_remote:
+        # Remote upstreams (SPEC-v0.3 §2.4): the local-exec pin and binary digests do
+        # not apply; the plan shows the L1/L2 story and probes like any other server.
+        plan.lines.append("  Local exec: N/A - not applicable (remote transport)")
+        plan.detail["local_exec"] = {"state": "n/a", "detail": "remote transport"}
+        try:
+            authorize_probe(
+                server,
+                current_l1_launch_hash=status.l1_launch_hash,
+                locked_l1_launch_hash=locked.l1_launch_hash if locked is not None else None,
+                trusted_l1_launch_hash=lookup_trusted_server_hash(state_dir, name, read_only=True),
+                trust_new=trust_new,
+            )
+        except IntegrityError as exc:
+            plan.untrusted = str(exc)
+            plan.lines.append(f"  L3 tools / L4 capabilities: NOT PROBED - {exc}")
+            plan.detail.update(probe="untrusted", untrusted=str(exc))
+            return plan
+        if launch_drifts:
+            plan.lines.append("  L3 tools / L4 capabilities: not probed (settle the drift above first)")
+            return plan
+        plan.probe_ready = True
+        return plan
+
     local_status = evaluate_local_exec(status, lookup_local_exec_pin(state_dir, name, read_only=True))
     plan.lines.append(f"  Local exec: {local_status.state.upper()} - {local_status.detail}")
     plan.detail["local_exec"] = {"state": local_status.state, "detail": local_status.detail}
@@ -181,19 +205,6 @@ def _assess_server(
         plan.changes.append(f"local executable: {local_status.detail}")
     elif local_status.state == STATE_UNVERIFIED:
         plan.unverified.append(f"local executable: {local_status.detail}")
-
-    if server.is_remote:
-        # Transition-period guard (SPEC-v0.3 §2.6): nothing about a remote upstream
-        # can be probed before M13; report it as a hard failure, not a preview.
-        detail = (
-            f"Server '{name}' uses remote transport '{server.transport}'; 'drongo plan' "
-            "cannot probe remote upstreams yet (the remote data plane lands in M13); "
-            "refusing to continue (fail-closed)."
-        )
-        plan.failure = ConfigError(detail)
-        plan.lines.append(f"  L3 tools / L4 capabilities: PROBE FAILED - {detail}")
-        plan.detail.update(probe="failed", failure=detail)
-        return plan
 
     try:
         authorize_probe(
@@ -236,7 +247,11 @@ def _probe(plan: ServerPlan, *, config: DrongoConfig, env: Mapping[str, str] | N
 
     observed = build_lock_entry(
         l1_launch_hash=plan.status.l1_launch_hash,
-        l2=plan.status.l2,
+        l2=(
+            replace(plan.status.l2, server_info=result.server_info)
+            if result.server_info is not None
+            else plan.status.l2
+        ),
         protocol_version=result.protocol_version,
         capabilities=result.capabilities,
         tools=result.tools,

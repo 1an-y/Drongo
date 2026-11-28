@@ -1,0 +1,593 @@
+"""Remote MCP upstream transports (SPEC-v0.3 §2): Streamable HTTP and legacy SSE.
+
+`httpx` is authorized ONLY inside this module (INV-24 / ADR-008). The hard red lines
+live here and cannot be turned off by configuration:
+
+- redirects: `follow_redirects=False`; any 3xx is fail-closed (SSRF / pin-bypass);
+- TLS: an explicit `ssl.SSLContext` (custom `ca_bundle` when configured); an optional
+  `tls_spki_sha256` pin is verified on a dedicated pinned TLS handshake before any
+  HTTP byte is sent — a mismatch refuses the session outright;
+- secrets: resolved by the caller (cli) and held in memory only, injected as request
+  headers; they are never logged, never serialized into errors, never persisted.
+
+Outgoing frames are POSTed by a single sequential poster task; incoming frames arrive
+on a queue that backs a reader exposing the same `read_message()` surface as
+`StdioFrameReader`, so the stdio bridge and probe run unmodified over remote upstreams.
+A transport failure marks the connection dead and pushes EOF: in-flight `tools/call`
+ledger records stay `DISPATCHED` (never `FAILED`) and the crash sweep turns them into
+`UNKNOWN` — the conservative semantics of SPEC-v0.3 §2.5.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import ssl
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any, TextIO
+from urllib.parse import urljoin, urlsplit
+
+import httpx
+
+from drongo.protocol import (
+    MAX_FRAME_BYTES,
+    JsonRpcMessage,
+    check_message_frame_size,
+    parse_jsonrpc_bytes,
+    serialize_jsonrpc,
+)
+from drongo.transport.stdio import write_diagnostic
+
+_SSE_EVENT_ENDPOINT = "endpoint"
+_SSE_EVENT_MESSAGE = "message"
+#: Bound for one SSE event's data; anything larger is a fail-closed transport fault.
+_MAX_SSE_EVENT_BYTES = MAX_FRAME_BYTES
+
+
+class RemoteTransportError(Exception):
+    """A fail-closed transport-level failure (redirect, bad TLS pin, 4xx/5xx, break)."""
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteEndpoint:
+    """Everything the remote transports need, prepared by the cli layer.
+
+    `transport` module must not import `config`/`integrity` (dependency DAG), so the
+    caller passes plain values: the normalized URL, expanded static headers, resolved
+    secret values (memory only) and TLS pin material.
+    """
+
+    url: str
+    transport: str  # "streamable_http" | "sse"
+    headers: dict[str, str] = field(default_factory=dict)
+    secrets: dict[str, str] = field(default_factory=dict)
+    ca_bundle: str | None = None
+    tls_spki_sha256: str | None = None
+    connect_timeout_s: float = 10.0
+
+
+# --------------------------------------------------------------------- TLS pinning
+
+
+def extract_spki_der(cert_der: bytes) -> bytes:
+    """Extract the DER-encoded SubjectPublicKeyInfo from a certificate's DER bytes.
+
+    A minimal DER TLV walk (no ASN.1 library): Certificate ::= SEQUENCE { tbs, sigAlg,
+    sig } and inside tbsCertificate the SubjectPublicKeyInfo follows the optional
+    [0] version, serialNumber, signature, issuer, validity and subject fields.
+    """
+    outer_tag, outer = _read_tlv(cert_der, 0)
+    if outer_tag != 0x30:
+        raise RemoteTransportError("certificate DER: outer element is not a SEQUENCE")
+    tbs_tag, tbs = _read_tlv(cert_der, outer.start)
+    if tbs_tag != 0x30:
+        raise RemoteTransportError("certificate DER: tbsCertificate is not a SEQUENCE")
+
+    cursor = tbs.start
+    if cert_der[cursor] == 0xA0:  # [0] EXPLICIT version
+        cursor = _read_tlv(cert_der, cursor)[1].end
+    for expected in (0x02, 0x30, 0x30, 0x30, 0x30):  # serial, signature, issuer, validity, subject
+        tag, span = _read_tlv(cert_der, cursor)
+        if tag != expected:
+            raise RemoteTransportError(
+                f"certificate DER: unexpected element tag 0x{tag:02x} in tbsCertificate"
+            )
+        cursor = span.end
+    spki_tag, spki = _read_tlv(cert_der, cursor)
+    if spki_tag != 0x30:
+        raise RemoteTransportError("certificate DER: SubjectPublicKeyInfo is not a SEQUENCE")
+    # The pinned SPKI (RFC 7469 semantics) is the full DER-encoded structure,
+    # including its own SEQUENCE header — hence from `cursor`, not `spki.start`.
+    return cert_der[cursor : spki.end]
+
+
+def _read_tlv(data: bytes, at: int) -> tuple[int, "_Tlv"]:
+    """Parse one DER tag-length-value at `at`; returns (tag, span)."""
+    if at >= len(data):
+        raise RemoteTransportError("certificate DER: truncated")
+    tag = data[at]
+    cursor = at + 1
+    length = data[cursor]
+    cursor += 1
+    if length & 0x80:
+        count = length & 0x7F
+        if count == 0 or cursor + count > len(data):
+            raise RemoteTransportError("certificate DER: invalid long-form length")
+        length = int.from_bytes(data[cursor : cursor + count], "big")
+        cursor += count
+    end = cursor + length
+    if end > len(data):
+        raise RemoteTransportError("certificate DER: value exceeds buffer")
+    return tag, _Tlv(start=cursor, end=end)
+
+
+class _Tlv:
+    __slots__ = ("start", "end")
+
+    def __init__(self, *, start: int, end: int) -> None:
+        self.start = start
+        self.end = end
+
+
+def verify_spki_pin(cert_der: bytes, pinned: str) -> None:
+    """Fail closed when the leaf certificate's SPKI digest does not match the pin."""
+    spki = extract_spki_der(cert_der)
+    observed = f"sha256:{hashlib.sha256(spki).hexdigest()}"
+    if observed != pinned:
+        raise RemoteTransportError(
+            f"TLS SPKI pin mismatch: pinned {pinned}, server presented {observed}"
+        )
+
+
+def build_ssl_context(*, ca_bundle: str | None) -> ssl.SSLContext:
+    """Explicit TLS context: system CA trust by default, a pinned CA bundle when given."""
+    if ca_bundle is not None:
+        return ssl.create_default_context(cafile=ca_bundle)
+    return ssl.create_default_context()
+
+
+async def preflight_tls_pin(endpoint: RemoteEndpoint) -> None:
+    """One dedicated TLS handshake whose peer certificate must match the SPKI pin.
+
+    Runs before any HTTP byte is sent; a mismatch closes the connection immediately
+    and the session is refused (SPEC-v0.3 §2.4). The data session itself then runs
+    over the same CA-verified context.
+    """
+    assert endpoint.tls_spki_sha256 is not None
+    split = urlsplit(endpoint.url)
+    host = split.hostname
+    port = split.port or (443 if split.scheme == "https" else 80)
+    if not host:
+        raise RemoteTransportError(f"endpoint URL has no host: '{_safe_url(endpoint.url)}'")
+    context = build_ssl_context(ca_bundle=endpoint.ca_bundle)
+    try:
+        reader, writer = await asyncio.open_connection(
+            host, port, ssl=context, server_hostname=host
+        )
+    except (OSError, ssl.SSLError) as exc:
+        raise RemoteTransportError(f"TLS preflight handshake failed: {exc}") from exc
+    try:
+        ssl_object = writer.get_extra_info("ssl_object")
+        cert_der = ssl_object.getpeercert(binary_form=True) if ssl_object is not None else None
+        if not cert_der:
+            raise RemoteTransportError("TLS handshake returned no peer certificate")
+        verify_spki_pin(cert_der, endpoint.tls_spki_sha256)
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+
+def _safe_url(url: str) -> str:
+    """URL form safe for logs: never carries credentials (userinfo is banned upstream)."""
+    return url
+
+
+# ----------------------------------------------------------------- frame endpoints
+
+
+class RemoteFrameReader:
+    """Queue-backed reader with the `StdioFrameReader.read_message()` surface."""
+
+    def __init__(self, queue: "asyncio.Queue[bytes | None]") -> None:
+        self._queue = queue
+
+    async def read_message(self) -> JsonRpcMessage | None:
+        raw = await self._queue.get()
+        if raw is None:
+            return None
+        message = parse_jsonrpc_bytes(raw)
+        check_message_frame_size(len(raw), message)
+        return message
+
+
+class RemoteFrameWriter:
+    """Queue-backed writer with the `StdioFrameWriter` surface (submit + close)."""
+
+    def __init__(self, upstream: "RemoteUpstream") -> None:
+        self._upstream = upstream
+
+    async def write_message(self, payload: Mapping[str, Any]) -> None:
+        data = serialize_jsonrpc(payload)
+        frame_len = len(data) - 1  # excluding trailing LF
+        if frame_len > MAX_FRAME_BYTES:
+            from drongo.protocol import FrameTooLargeError
+
+            raise FrameTooLargeError(
+                f"Outgoing frame size {frame_len} exceeds hard cap of {MAX_FRAME_BYTES} bytes.",
+                limit_bytes=MAX_FRAME_BYTES,
+                actual_bytes=frame_len,
+            )
+        await self._upstream._submit(data)
+
+    async def close(self) -> None:
+        await self._upstream.aclose()
+
+
+class RemoteUpstream:
+    """One remote MCP upstream connection: sequential POST pump + incoming queue.
+
+    - `streamable_http`: every frame is POSTed to the endpoint URL; responses arrive
+      in the POST's own JSON body or its SSE stream; after the `initialize` response
+      a background GET SSE channel is opened for server-initiated notifications
+      (silently disabled when the server answers 405).
+    - `sse` (legacy): a GET SSE stream on the base URL first delivers the `endpoint`
+      event whose target is validated same-origin (fail-closed otherwise); every
+      frame is POSTed to that endpoint and responses arrive on the GET stream.
+    """
+
+    def __init__(self, endpoint: RemoteEndpoint, *, stderr: TextIO | None = None) -> None:
+        if endpoint.transport not in ("streamable_http", "sse"):
+            raise RemoteTransportError(
+                f"unsupported remote transport {endpoint.transport!r}"
+            )
+        self._endpoint = endpoint
+        self._stderr = stderr
+        self._client: httpx.AsyncClient | None = None
+        # The SSE channels are long-lived streams; they get a dedicated client so a
+        # POST connection closing (normal server behavior) can never invalidate the
+        # pooled connection the channel rides on.
+        self._sse_client: httpx.AsyncClient | None = None
+        self._incoming: "asyncio.Queue[bytes | None]" = asyncio.Queue()
+        self._outgoing: "asyncio.Queue[bytes]" = asyncio.Queue(maxsize=256)
+        self._post_url: str | None = None
+        self._session_id: str | None = None
+        self._failure: Exception | None = None
+        self._tasks: list[asyncio.Task[None]] = []
+        self._closed = False
+        self._get_channel_started = False
+        # Legacy SSE: frames may only be POSTed after the endpoint event names the
+        # target; senders wait (bounded) for discovery instead of racing it.
+        self._endpoint_ready: asyncio.Event = asyncio.Event()
+
+    # -- lifecycle -------------------------------------------------------------
+
+    async def connect(self) -> None:
+        if self._client is not None:
+            return
+        if self._endpoint.tls_spki_sha256 is not None:
+            if urlsplit(self._endpoint.url).scheme != "https":
+                raise RemoteTransportError(
+                    "tls_spki_sha256 pinning requires an https endpoint"
+                )
+            await preflight_tls_pin(self._endpoint)
+        context = build_ssl_context(ca_bundle=self._endpoint.ca_bundle)
+        self._client = httpx.AsyncClient(
+            follow_redirects=False,
+            verify=context,
+            timeout=httpx.Timeout(connect=self._endpoint.connect_timeout_s, read=None, write=30.0, pool=10.0),
+            headers={name: value for name, value in self._endpoint.headers.items()},
+        )
+        self._sse_client = httpx.AsyncClient(
+            follow_redirects=False,
+            verify=context,
+            timeout=httpx.Timeout(
+                connect=self._endpoint.connect_timeout_s, read=None, write=30.0, pool=10.0
+            ),
+            headers={name: value for name, value in self._endpoint.headers.items()},
+        )
+        if self._endpoint.transport == "sse":
+            self._start_sse_channel(self._endpoint.url, discover_endpoint=True)
+        else:
+            self._post_url = self._endpoint.url
+        self._tasks.append(asyncio.create_task(self._poster(), name="drongo-remote-poster"))
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks = []
+        client = self._client
+        self._client = None
+        if client is not None:
+            await client.aclose()
+        sse_client = self._sse_client
+        self._sse_client = None
+        if sse_client is not None:
+            await sse_client.aclose()
+        self._push_eof()
+
+    # -- frame surface -----------------------------------------------------------
+
+    @property
+    def frame_reader(self) -> RemoteFrameReader:
+        return RemoteFrameReader(self._incoming)
+
+    @property
+    def frame_writer(self) -> RemoteFrameWriter:
+        return RemoteFrameWriter(self)
+
+    def current_failure(self) -> Exception | None:
+        """The transport-level failure that killed this connection, if any.
+
+        The probe surface uses it to report the true cause (redirect refusal, TLS
+        fault, HTTP error) instead of a plain EOF.
+        """
+        return self._failure
+
+    async def _submit(self, raw: bytes) -> None:
+        if self._failure is not None:
+            raise RemoteTransportError(f"remote connection already failed: {self._failure}")
+        if self._closed:
+            raise RemoteTransportError("remote connection is closed")
+        if self._endpoint.transport == "sse" and not self._endpoint_ready.is_set():
+            # Bounded wait for the legacy endpoint discovery; a dead channel fails us
+            # first (the failure path sets the event via _fail's EOF ordering below).
+            waiter = asyncio.create_task(self._wait_endpoint_or_failure())
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(waiter), timeout=self._endpoint.connect_timeout_s
+                )
+            except asyncio.TimeoutError:
+                raise RemoteTransportError(
+                    "legacy SSE endpoint event not received in time; refusing to send"
+                ) from None
+            finally:
+                if not waiter.done():
+                    waiter.cancel()
+            if self._failure is not None:
+                raise RemoteTransportError(
+                    f"remote connection already failed: {self._failure}"
+                )
+        try:
+            self._outgoing.put_nowait(raw)
+        except asyncio.QueueFull:
+            raise RemoteTransportError("remote upstream send queue is saturated")
+
+    async def _wait_endpoint_or_failure(self) -> None:
+        await self._endpoint_ready.wait()
+
+    def _push_eof(self) -> None:
+        self._incoming.put_nowait(None)
+
+    def _fail(self, exc: Exception) -> None:
+        if self._failure is None:
+            self._failure = exc
+        # Release legacy-SSE senders waiting for endpoint discovery: they re-check
+        # the failure and refuse.
+        self._endpoint_ready.set()
+        self._push_eof()
+
+    # -- poster ------------------------------------------------------------------
+
+    async def _poster(self) -> None:
+        try:
+            while True:
+                raw = await self._outgoing.get()
+                await self._post_once(raw)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._fail(exc)
+
+    def _request_headers(self, *, for_sse: bool) -> dict[str, str]:
+        headers: dict[str, str] = {
+            "Accept": "text/event-stream" if for_sse else "application/json, text/event-stream",
+        }
+        if self._session_id is not None:
+            headers["mcp-session-id"] = self._session_id
+        # Resolved secrets become request headers here and nowhere else (memory only).
+        headers.update(self._endpoint.secrets)
+        return headers
+
+    async def _post_once(self, raw: bytes) -> None:
+        assert self._client is not None
+        is_initialize = _is_initialize_request(raw)
+        try:
+            async with self._client.stream(
+                "POST",
+                self._post_url,
+                content=raw,
+                headers=self._request_headers(for_sse=False),
+            ) as response:
+                self._capture_session_id(response.headers)
+                self._reject_response_status(response, context="POST")
+                content_type = response.headers.get("content-type", "")
+                if "text/event-stream" in content_type:
+                    await self._consume_sse(response.aiter_lines(), discover=False)
+                elif "application/json" in content_type:
+                    body = await response.aread()
+                    self._push_json_body(body)
+                else:
+                    # e.g. 202 Accepted with an empty body: the response arrives on the
+                    # SSE channel instead; nothing to push here.
+                    await response.aread()
+        finally:
+            if is_initialize and not self._get_channel_started and not self._closed:
+                self._start_get_channel_tolerant()
+
+    def _capture_session_id(self, headers: httpx.Headers) -> None:
+        session_id = headers.get("mcp-session-id")
+        if session_id:
+            self._session_id = session_id
+
+    def _reject_response_status(self, response: httpx.Response, *, context: str) -> None:
+        status = response.status_code
+        if 300 <= status < 400:
+            # Redirects are forbidden outright (SSRF / TLS-pin bypass); no configuration.
+            raise RemoteTransportError(
+                f"{context} returned HTTP {status}; redirects are forbidden (fail-closed)"
+            )
+        if status >= 400:
+            raise RemoteTransportError(f"{context} returned HTTP {status}")
+
+    def _push_json_body(self, body: bytes) -> None:
+        stripped = body.strip()
+        if not stripped:
+            return
+        self._push_frame_bytes(stripped)
+
+    def _push_frame_bytes(self, raw: bytes) -> None:
+        if len(raw) > MAX_FRAME_BYTES:
+            raise RemoteTransportError(
+                f"upstream frame of {len(raw)} bytes exceeds the {MAX_FRAME_BYTES}-byte cap"
+            )
+        self._incoming.put_nowait(raw)
+
+    # -- SSE ---------------------------------------------------------------------
+
+    def _start_sse_channel(self, url: str, *, discover_endpoint: bool) -> None:
+        self._get_channel_started = True
+        self._tasks.append(
+            asyncio.create_task(
+                self._run_sse_channel(url, discover_endpoint=discover_endpoint),
+                name="drongo-remote-sse",
+            )
+        )
+
+    def _start_get_channel_tolerant(self) -> None:
+        """Streamable HTTP: a GET SSE channel for server-initiated notifications."""
+        if self._get_channel_started or self._closed or self._client is None:
+            return
+        self._get_channel_started = True
+        self._tasks.append(
+            asyncio.create_task(self._run_get_channel(), name="drongo-remote-get")
+        )
+
+    async def _run_get_channel(self) -> None:
+        assert self._sse_client is not None
+        try:
+            async with self._sse_client.stream(
+                "GET",
+                self._endpoint.url,
+                headers=self._request_headers(for_sse=True),
+            ) as response:
+                if response.status_code == 405:
+                    # The server offers no GET channel: notifications ride on POSTs only.
+                    return
+                self._reject_response_status(response, context="GET channel")
+                content_type = response.headers.get("content-type", "")
+                if "text/event-stream" not in content_type:
+                    raise RemoteTransportError(
+                        f"GET channel returned unexpected content-type {content_type!r}"
+                    )
+                await self._consume_sse(response.aiter_lines(), discover=False)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # Losing the notification channel is a transport failure like any other.
+            self._fail(exc)
+
+    async def _run_sse_channel(self, url: str, *, discover_endpoint: bool) -> None:
+        assert self._sse_client is not None
+        try:
+            async with self._sse_client.stream(
+                "GET", url, headers=self._request_headers(for_sse=True)
+            ) as response:
+                self._reject_response_status(response, context="SSE channel")
+                content_type = response.headers.get("content-type", "")
+                if "text/event-stream" not in content_type:
+                    raise RemoteTransportError(
+                        f"SSE channel returned unexpected content-type {content_type!r}"
+                    )
+                await self._consume_sse(response.aiter_lines(), discover=discover_endpoint)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._fail(exc)
+
+    async def _consume_sse(self, lines: Any, *, discover: bool) -> None:
+        """Parse one SSE stream; `message` frames join the incoming queue.
+
+        In discovery mode the first `endpoint` event sets the POST target — validated
+        same-origin against the configured URL (fail-closed on any deviation, so a
+        malicious server cannot redirect our POSTs across the network)."""
+        event_name: str | None = None
+        data_parts: list[str] = []
+        async for line in lines:
+            if line == "" or line == "\r":
+                if event_name is None and not data_parts:
+                    continue
+                await self._dispatch_sse_event(
+                    event_name or _SSE_EVENT_MESSAGE,
+                    "\n".join(data_parts),
+                    discover=discover,
+                )
+                event_name = None
+                data_parts = []
+                continue
+            if line.startswith(":"):
+                continue
+            if line.startswith("event:"):
+                event_name = line[len("event:") :].strip()
+            elif line.startswith("data:"):
+                part = line[len("data:") :]
+                if part.startswith(" "):
+                    part = part[1:]
+                data_parts.append(part)
+            # Unrecognized SSE fields (id:, retry:) are ignored.
+
+    async def _dispatch_sse_event(self, event: str, data: str, *, discover: bool) -> None:
+        if not data:
+            return
+        if event == _SSE_EVENT_ENDPOINT:
+            if not discover:
+                raise RemoteTransportError(
+                    "unexpected 'endpoint' event outside legacy SSE discovery"
+                )
+            self._set_post_url_from_endpoint(data)
+            return
+        if event not in (_SSE_EVENT_MESSAGE, None):
+            write_diagnostic(
+                f"dropped SSE event {event!r}",
+                stderr=self._stderr,
+            )
+            return
+        raw = data.encode("utf-8")
+        self._push_frame_bytes(raw)
+
+    def _set_post_url_from_endpoint(self, data: str) -> None:
+        target = urljoin(self._endpoint.url, data.strip())
+        base = urlsplit(self._endpoint.url)
+        resolved = urlsplit(target)
+        if (resolved.scheme, resolved.hostname, resolved.port) != (
+            base.scheme,
+            base.hostname,
+            base.port,
+        ):
+            self._endpoint_ready.set()  # release waiting senders: they must fail
+            raise RemoteTransportError(
+                "legacy SSE 'endpoint' event targets a different origin "
+                f"({_safe_origin(resolved)}); refusing (fail-closed)"
+            )
+        self._post_url = target
+        self._endpoint_ready.set()
+
+
+def _safe_origin(split: Any) -> str:
+    return f"{split.scheme}://{split.netloc}"
+
+
+def _is_initialize_request(raw: bytes) -> bool:
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return False
+    return isinstance(parsed, dict) and parsed.get("method") == "initialize"

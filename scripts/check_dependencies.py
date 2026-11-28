@@ -59,7 +59,7 @@ ALLOWED_THIRD_PARTY_BY_MODULE: dict[str, frozenset[str]] = {
     "storage": frozenset(),
     "policy": frozenset(),
     "process": frozenset(),
-    "transport": frozenset(),
+    "transport": frozenset({"httpx"}),
     "runtime": frozenset(),
     "cli": frozenset(),
     "config": frozenset({"yaml"}),
