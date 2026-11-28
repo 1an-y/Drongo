@@ -8,7 +8,7 @@
 
 **Unify · Verify · Protect**
 
-Drongo is a declarative Model Context Protocol (MCP) control plane and runtime security gateway. Define your upstream servers once, sync their proxy entries to Codex, Claude Code, and VS Code, and enforce the same tool policy when each client calls them. v0.2 adds stateful governance on top of that static policy: tools can require a one-shot human approval, non-idempotent calls survive a crash without blind retries, and injected secrets are masked on their way out. Drongo supports stdio and remote HTTP/SSE upstreams on Linux and macOS with Python 3.12 or later.
+Drongo is a declarative Model Context Protocol (MCP) control plane and runtime security gateway. Define your upstream servers once, sync their proxy entries across supported clients, and enforce the same tool policy when each client calls them. v0.2 adds stateful governance on top of that static policy: tools can require a one-shot human approval, non-idempotent calls survive a crash without blind retries, and injected secrets are masked on their way out. Drongo supports stdio and remote HTTP/SSE upstreams on Linux and macOS with Python 3.12 or later.
 
 ## Quick start
 
@@ -107,7 +107,7 @@ drongo tokens
 
 ## Stateful governance
 
-v0.2 turns the static allow-list into a three-state policy. `require_approval` in a profile grants a tool conditionally: every call needs a one-shot human approval, while `extra_require_approval` in a workspace `.drongo.yaml` can only tighten what the user already allows. An approval binds the session, the verified tool definition, and the exact arguments; a watchdog denies by default when nobody answers in time.
+v0.2 turns the static allow-list into a three-state policy. `require_approval` in a profile grants a tool conditionally: each call needs a one-shot human approval by default, while `extra_require_approval` in a workspace `.drongo.yaml` can only tighten what the user already allows. An approval binds the session, the verified tool definition, and the exact arguments; a watchdog denies by default when nobody answers in time.
 
 ```yaml
 profiles:
@@ -149,6 +149,43 @@ drongo state resolve EXEC_ID --note "branch was never deleted"
 
 Tool responses are also scanned on their way back: values Drongo injected as secrets (and their Base64 or URL-encoding variants) are replaced with `[REDACTED:SECRET:KEY_NAME]` before the client ever sees them.
 
+## Parameter rules and approval leases
+
+A profile can constrain a tool argument with `param_rules`. This example blocks filesystem writes outside the workspace's `docs` directory. The tool still needs the approval declared in the profile.
+
+```yaml
+    require_approval: ["filesystem.write_*"]
+    param_rules:
+      - name: docs_only
+        tool: "filesystem.write_*"
+        argument: path
+        operator: path_under
+        value: "${WORKSPACE}/docs"
+        on_failure: deny
+```
+
+Workspace `extra_param_rules` only tighten the effective policy. Missing or invalid arguments fail closed. The [v0.4 specification](docs/SPEC-v0.4.md) lists all supported assertions.
+
+Grant a lease explicitly when approving a call. A session lease ends with that session. A timed lease applies to the workspace until it expires, up to `defaults.max_lease_ttl_ms`. The default scope is the verified tool. `path_prefix` scopes the lease to the approved call's top-level `path` and its descendants.
+
+```sh
+drongo approve allow APPROVAL_ID --lease 15m --lease-scope path_prefix
+```
+
+```sh
+drongo approve leases
+```
+
+```sh
+drongo approve revoke LEASE_ID
+```
+
+Drongo checks current tool policy, parameter rules, integrity and the `UNKNOWN` ledger before a leased call. Pending approvals remain bound to their own sessions. Drift and tool-list changes revoke the server's leases.
+
+## Client sync adapters
+
+Drongo supports stdio and loopback HTTP endpoint entries for Codex, Claude Code, VS Code, OpenCode, Antigravity, ZCode, Qoder and Hermes. Set the adapter name and the platform's actual configuration path in `clients`. The [client configuration table](docs/SPEC-v0.4.md#3-客户端) lists the five new formats. Pi's adapter is disabled pending verification of an installed extension's config format.
+
 ## Remote upstreams and the local daemon
 
 - **Remote upstreams.** Choose `streamable_http` or legacy `sse`. Drongo checks the locked launch configuration (L1), TLS channel evidence (L2), and the complete tool definitions (L3). HTTPS is the default and redirects are rejected. You can pin the server’s TLS SPKI and provide a CA bundle whose digest is tracked in the lock. Injected authorization values are redacted at egress. A call that loses its response remains unresolved and becomes `UNKNOWN` during the next ledger sweep.
@@ -165,6 +202,8 @@ Tool responses are also scanned on their way back: values Drongo injected as sec
 
 ### Explicit Non-Guarantees
 
+- `path_under` compares normalized path segments. Symlinks, hard links, mounts and upstream path resolution can change the actual target. Use filesystem permissions or an OS sandbox for execution-time confinement.
+
 - v0.1 does **not** provide an OS process sandbox. An upstream server runs as your user and can access files and the network with your account's permissions.
 - `version_pinned` covers the declared package version. It does **not** pin transitive dependencies or certify the package's code.
 - Online probes by `plan`, `lock`, and `verify` execute upstream code. Drongo requires trust for probing. Review the command before authorizing it with `drongo trust server`.
@@ -177,7 +216,7 @@ Tool responses are also scanned on their way back: values Drongo injected as sec
 
 ## Documentation
 
-- [Technical specification](docs/SPEC-v0.1.md), [v0.2 increment](docs/SPEC-v0.2.md), and [v0.3 increment](docs/SPEC-v0.3.md)
+- [Technical specification](docs/SPEC-v0.1.md), [v0.2 increment](docs/SPEC-v0.2.md), [v0.3 increment](docs/SPEC-v0.3.md), and [v0.4 increment](docs/SPEC-v0.4.md)
 - [Architecture](docs/ARCHITECTURE.md) and [threat model](docs/THREAT_MODEL.md)
 - [Acceptance tests](docs/ACCEPTANCE_TESTS.md)
 - [Changelog](CHANGELOG.md)

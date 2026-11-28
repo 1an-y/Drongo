@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.0]
+
+- **M17.** Added v0.4 configuration for parameter rules, workspace restrictions, lease limits, and client adapter identifiers.
+- **M18.** Added parameter policy for lexical paths, hosts, equality, set membership, globs, and length. Malformed operands fail closed. Workspace rules can only tighten policy. The audit records matched rule names, and governed approval previews omit raw arguments.
+- **M19.** Added session and timed workspace leases with tool and path-prefix scopes, listing, and revocation. Forwarded leases leave their ID in the ledger and audit. Drift revokes active leases, and live policy, replay protection, and egress redaction still apply. SQLite schema v2 preserves legacy history.
+- **M20.** Added lossless sync, loopback HTTP entries, and credential-redacting import for OpenCode, Antigravity, ZCode, Qoder, and Hermes. Pi remains disabled pending an installed extension with a verified configuration schema.
+- **M21.** Added GT-74 for v0.3 upgrade compatibility and GT-75 for concurrent pooled policy, leases, and redaction. v0.4 Golden Tests span GT-61 through GT-75.
+
 ## [0.3.0]
 
 - **M12.** Froze the v0.3 configuration and lock contracts, including remote L1 hashes, TLS channel evidence, secret-based pool keys, and compatibility with existing stdio locks. Added `httpx` solely for the remote upstream client.
@@ -28,6 +36,7 @@
 - Client import with secret references and redacted integrity and sync plans. `sync` defaults to all enabled clients and reports launch fields it clears during explicit adoption.
 - Apache-2.0 packaging, Linux and macOS CI on Python 3.12 and 3.13, isolated wheel smoke tests, and Trusted Publishing workflows for TestPyPI and PyPI.
 
+[0.4.0]: https://github.com/1an-y/Drongo/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/1an-y/Drongo/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/1an-y/Drongo/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/1an-y/Drongo/releases/tag/v0.1.0

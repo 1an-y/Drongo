@@ -1,0 +1,38 @@
+schema_version: "0.1"
+defaults:
+  profile: default
+  on_unknown_tool: deny
+  on_drift: block
+  on_list_changed: reverify
+  probe_timeout_ms: 5000
+  approval_timeout_ms: 10000
+  audit_log: "${DRONGO_STATE_DIR}/audit.jsonl"
+servers:
+  mock:
+    transport: stdio
+    command: "${HOME}/python"
+    args: ["${HOME}/mock_mcp.py", "--tools-file=${HOME}/tools.json", "--record-file=${HOME}/record.jsonl", "--echo-env"]
+    env_allowlist: ["PATH"]
+    secrets:
+      LEGACY_SECRET: "env:GT74_SECRET"
+    isolation: shared
+    integrity:
+      guarantee: dev_unpinned
+daemon:
+  idle_ttl_ms: 300000
+  http:
+    enabled: false
+profiles:
+  default:
+    servers: [mock]
+    discovery_mode: progressive
+    allow: ["mock.read_*", "mock.echo_env", "drongo.*"]
+    deny: []
+    require_approval: ["mock.write_*"]
+clients:
+  codex:
+    enabled: true
+    adapter: codex-toml
+    config_path:
+      darwin: "${HOME}/config.toml"
+      linux: "${HOME}/config.toml"
