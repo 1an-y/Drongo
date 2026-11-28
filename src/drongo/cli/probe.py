@@ -236,6 +236,7 @@ def build_remote_endpoint(
     *,
     env: Mapping[str, str] | None,
     cwd: Path | None = None,
+    resolved_secrets: Mapping[str, str] | None = None,
 ) -> RemoteEndpoint:
     """Prepare the plain-value endpoint the remote transports consume.
 
@@ -265,7 +266,7 @@ def build_remote_endpoint(
         url=normalize_remote_url(server.url or ""),
         transport=server.transport,
         headers=headers,
-        secrets=resolve_server_secrets(server, env=env),
+        secrets=(resolve_server_secrets(server, env=env) if resolved_secrets is None else dict(resolved_secrets)),
         ca_bundle=ca_bundle,
         tls_spki_sha256=server.tls_spki_sha256,
     )

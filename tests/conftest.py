@@ -603,7 +603,10 @@ class WrapSession:
         return exit_code
 
 
-async def start_wrap(sandbox: DrongoSandbox, *, server: str = "mock", profile: str | None = None) -> WrapSession:
+async def start_wrap(
+    sandbox: DrongoSandbox, *, server: str = "mock", profile: str | None = None,
+    daemon_mode: str = "auto",
+) -> WrapSession:
     """Start `drongo wrap` in-process with a socketpair standing in for the client's stdio."""
     client_sock, proxy_sock = socket.socketpair()
     client_raw_reader, client_raw_writer = await asyncio.open_connection(sock=client_sock)
@@ -621,6 +624,7 @@ async def start_wrap(sandbox: DrongoSandbox, *, server: str = "mock", profile: s
             client_writer=StdioFrameWriter(proxy_raw_writer),
             session_observer=sessions.append,
             bridge_observer=bridges.append,
+            daemon_mode=daemon_mode,
         )
     )
     return WrapSession(
@@ -634,9 +638,12 @@ async def start_wrap(sandbox: DrongoSandbox, *, server: str = "mock", profile: s
 
 
 @asynccontextmanager
-async def wrapped(sandbox: DrongoSandbox, *, server: str = "mock", profile: str | None = None):
+async def wrapped(
+    sandbox: DrongoSandbox, *, server: str = "mock", profile: str | None = None,
+    daemon_mode: str = "auto",
+):
     """Start wrap, yield the client-side session, and always close it and collect the exit code."""
-    proxy = await start_wrap(sandbox, server=server, profile=profile)
+    proxy = await start_wrap(sandbox, server=server, profile=profile, daemon_mode=daemon_mode)
     try:
         yield proxy
     finally:

@@ -200,6 +200,10 @@ class RuntimeSession:
         self._audit_sink = audit
         self._store = store
         self._send = send_to_client
+        # v0.3 daemon mode (SPEC-v0.3 §4.4): the wrap reports its own drift lock so
+        # drongod can fan the lock out to every other session on the pooled instance.
+        self._on_drift_locked: Callable[[], None] | None = None
+        self._pending_pool_drift: str | None = None
         self._forward_client: ForwardClient | None = None
         self._secrets: dict[str, str] = {}
         self._generation = 0
@@ -943,8 +947,7 @@ class RuntimeSession:
         self, reason: str, *, details: Mapping[str, Any] | None = None
     ) -> None:
         """Terminal for the session: nothing leaves DRIFT_LOCKED except CLOSED."""
-        self._transition(RuntimeState.DRIFT_LOCKED, reason)
-        self._cancel_approvals("drift_locked")
+        self._enter_drift_locked(reason)
         self._audit(
             "LOCK_DRIFT",
             outcome=OUTCOME_DENIED,
@@ -953,12 +956,38 @@ class RuntimeSession:
             details=dict(details or {}),
         )
 
+    def set_pool_drift_reporter(self, report: Callable[[], None]) -> None:
+        self._on_drift_locked = report
+
+    def _enter_drift_locked(self, reason: str, *, report: bool = True) -> None:
+        self._transition(RuntimeState.DRIFT_LOCKED, reason)
+        self._cancel_approvals("drift_locked")
+        if report and self._on_drift_locked is not None:
+            self._on_drift_locked()
+
+    def apply_pool_drift(self, pool_key: str) -> None:
+        if self._state.state is RuntimeState.STARTING:
+            self._pending_pool_drift = pool_key
+            return
+        if self._state.state in (RuntimeState.DRIFT_LOCKED, RuntimeState.CLOSED):
+            return
+        self._enter_drift_locked("pool drift", report=False)
+        verification = self._verification
+        if verification is not None and not verification.future.done():
+            verification.future.set_exception(VerificationError("pool drift"))
+            if verification.task is not None:
+                verification.task.cancel()
+        self._audit("LOCK_DRIFT", outcome=OUTCOME_DENIED, source="drongod", pool_key=pool_key)
+
     def _on_initialized(self) -> None:
         if self.launch_mode is not LaunchMode.LIVE:
             return
         if self._handshake_rejected or self._state.state is not RuntimeState.STARTING:
             return
         self._transition(RuntimeState.VERIFYING_INITIAL, "notifications/initialized")
+        if self._pending_pool_drift is not None:
+            self.apply_pool_drift(self._pending_pool_drift)
+            return
         self._begin_verification("initial")
 
     def _begin_verification(self, trigger: str) -> None:
@@ -1081,7 +1110,7 @@ class RuntimeSession:
         """A buggy failure handler left the session unlocked: lock it and say why."""
         if self._state.state is RuntimeState.CLOSED:
             return
-        self._transition(RuntimeState.DRIFT_LOCKED, _DID_NOT_SETTLE)
+        self._enter_drift_locked(_DID_NOT_SETTLE)
         try:
             self._audit(
                 "LOCK_DRIFT",
@@ -1120,7 +1149,7 @@ class RuntimeSession:
         # Extra fields go under one `details` mapping so they can never shadow a reserved key.
         details = dict(details or {})
         self._record_verification(verification, outcome, {"reason": str(error), **details})
-        self._transition(RuntimeState.DRIFT_LOCKED, f"verification {outcome}: {error}")
+        self._enter_drift_locked(f"verification {outcome}: {error}")
         self._audit(event, outcome=OUTCOME_DENIED, code=int(code), reason=str(error), details=details)
         if settle:
             verification.future.set_exception(error)

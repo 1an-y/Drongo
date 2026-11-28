@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from drongo.cli.probe import build_remote_endpoint
 from drongo.cli.servers import ServerStatus, compute_server_status, evaluate_local_exec
 from drongo.config import (
     EXIT_CONFIG_ERROR,
@@ -41,6 +42,7 @@ from drongo.integrity import (
     LayerDrift,
     LockEntry,
     check_host_binary_digest,
+    compute_l1_launch_hash,
     diff_launch,
     host_platform_key,
     load_lock_if_present,
@@ -69,7 +71,14 @@ from drongo.transport import (
     open_stdio_streams,
     write_diagnostic,
 )
-from drongo.cli.probe import build_remote_endpoint
+from drongo.transport.daemon_link import (
+    SOCKET_FILENAME,
+    DaemonFrameReader,
+    DaemonFrameWriter,
+    encode_control,
+    open_daemon_connection,
+    split_frame,
+)
 
 
 def offline_drift_details(
@@ -170,6 +179,70 @@ def _graceful_termination() -> Iterator[asyncio.Event]:
             loop.remove_signal_handler(signum)
 
 
+async def _attach_daemon(
+    *,
+    state_dir: Path,
+    server: ServerConfig,
+    env: Mapping[str, str] | None,
+    cwd: Path | None,
+    session: RuntimeSession,
+    profile_name: str,
+    timeout_s: float = 2.0,
+) -> tuple[DaemonFrameReader, DaemonFrameWriter, dict[str, str]] | None:
+    """Attach this session to drongod's pooled instance (SPEC-v0.3 §1.3, §4).
+
+    Returns the daemon-backed frame endpoints and the secrets used for the launch, or None when the
+    daemon is not running (the caller decides between fallback and fail-closed).
+    The resolved secret values travel over the same-UID 0600 socket and live only
+    in the daemon's memory (it owns the upstream process)."""
+    socket_path = state_dir / SOCKET_FILENAME
+    try:
+        raw_reader, raw_writer = await asyncio.wait_for(
+            open_daemon_connection(socket_path), timeout=timeout_s
+        )
+    except (FileNotFoundError, ConnectionRefusedError):
+        return None
+    except (TimeoutError, OSError) as exc:
+        raise ConfigError("Cannot authenticate or connect to drongod.") from exc
+
+    daemon_writer = DaemonFrameWriter(raw_writer)
+    try:
+        secrets = resolve_server_secrets(server, env=env)
+        await daemon_writer.write_control({
+            "op": "attach",
+            "server": server.name,
+            "l1_launch_hash": compute_l1_launch_hash(server),
+            "session_id": session.session_id,
+            "workspace_path": os.path.realpath(cwd or os.getcwd()),
+            "profile_name": profile_name,
+            "secrets": secrets,
+        })
+        first = await asyncio.wait_for(raw_reader.readline(), timeout=timeout_s)
+        control, _ = split_frame(first.strip())
+        if control is None or control.get("op") != "attach_ok":
+            raise ConfigError((control or {}).get("detail", "drongod refused the attachment."))
+    except (TimeoutError, OSError, ValueError) as exc:
+        await daemon_writer.close()
+        raise ConfigError("drongod did not complete the attachment.") from exc
+    except BaseException:
+        await daemon_writer.close()
+        raise
+    pool_key = control["pool_key"]
+
+    def on_control(control: dict) -> None:
+        if control.get("op") == "pool_drift":
+            session.apply_pool_drift(pool_key)
+        if control.get("op") == "list_changed":
+            session.on_list_changed()
+            raw_writer.write(encode_control({"op": "list_changed_ack", "epoch": control["epoch"]}))
+
+    def report_drift() -> None:
+        raw_writer.write(encode_control({"op": "session_drift"}))
+
+    session.set_pool_drift_reporter(report_drift)
+    return DaemonFrameReader(raw_reader, on_control=on_control), daemon_writer, secrets
+
+
 async def _run_live(
     *,
     server: ServerConfig,
@@ -179,21 +252,32 @@ async def _run_live(
     client_reader: StdioFrameReader,
     client_writer: StdioFrameWriter,
     bridge_observer: Callable[[StdioProtocolBridge], None] | None = None,
+    daemon_endpoints: tuple[DaemonFrameReader, DaemonFrameWriter, dict[str, str]] | None = None,
 ) -> int:
     """Start the (already trusted and verified) upstream and run the guarded bridge.
 
     stdio servers spawn a scrubbed subprocess; remote upstreams connect over the
-    v0.3 HTTP/SSE transports (SPEC-v0.3 §2). Secrets resolve here, right before the
-    upstream starts (missing -> Exit 3); the session holds them in memory only.
+    v0.3 HTTP/SSE transports (SPEC-v0.3 §2); a drongod attachment relays to the
+    daemon's pooled instance instead (§1.3, §4). Secrets resolve here, right before
+    the upstream starts (missing -> Exit 3); the session holds them in memory only.
     """
-    secrets = resolve_server_secrets(server, env=env)
+    daemon_link = daemon_endpoints
+    secrets = daemon_link[2] if daemon_link is not None else resolve_server_secrets(server, env=env)
     session.set_secrets(secrets)
 
     remote: RemoteUpstream | None = None
     stderr_task: asyncio.Task[None] | None = None
-    if server.is_remote:
+    if daemon_link is not None:
+        upstream_reader = daemon_link[0]
+        upstream_writer = daemon_link[1]
+
+        async def reclaim_daemon_link() -> None:
+            await daemon_link[1].close()
+
+        reclaim_upstream = reclaim_daemon_link
+    elif server.is_remote:
         remote = RemoteUpstream(
-            build_remote_endpoint(server, env=env, cwd=cwd),
+            build_remote_endpoint(server, env=env, cwd=cwd, resolved_secrets=secrets),
             stderr=sys.stderr,
         )
         await remote.connect()
@@ -273,7 +357,11 @@ async def _run_live(
         if stderr_task is not None:
             stderr_task.cancel()
             await asyncio.gather(stderr_task, return_exceptions=True)
-        if remote is not None:
+        if daemon_link is not None:
+            # Daemon-backed upstream: only the UDS link closes; drongod owns the
+            # pooled instance lifecycle.
+            await daemon_link[1].close()
+        elif remote is not None:
             # Remote connection teardown (no process group to reclaim).
             await remote.aclose()
         else:
@@ -303,6 +391,7 @@ async def run_wrap(
     client_writer: StdioFrameWriter | None = None,
     session_observer: Callable[[RuntimeSession], None] | None = None,
     bridge_observer: Callable[[StdioProtocolBridge], None] | None = None,
+    daemon_mode: str = "auto",
 ) -> int:
     """Serve one MCP client session for `server_name` until it closes its side.
 
@@ -369,6 +458,22 @@ async def run_wrap(
         client_writer = StdioFrameWriter(raw_writer)
     try:
         if requires_upstream(mode):
+            daemon_endpoints: tuple | None = None
+            if daemon_mode != "standalone":
+                daemon_endpoints = await _attach_daemon(
+                    state_dir=state_dir,
+                    server=config.servers[server_name],
+                    env=env,
+                    cwd=cwd,
+                    session=session,
+                    profile_name=resolved.user_profile_name,
+                )
+                if daemon_endpoints is None and daemon_mode == "require":
+                    raise ConfigError(
+                        f"drongod is not running ({state_dir / SOCKET_FILENAME} absent "
+                        "or unreachable); --require-daemon refuses to fall back "
+                        "(fail-closed, SPEC-v0.3 §1.3)"
+                    )
             return await _run_live(
                 server=config.servers[server_name],
                 env=env,
@@ -377,7 +482,16 @@ async def run_wrap(
                 client_reader=client_reader,
                 client_writer=client_writer,
                 bridge_observer=bridge_observer,
+                daemon_endpoints=daemon_endpoints,
             )
+        if daemon_mode == "require":
+            try:
+                _, writer = await asyncio.wait_for(
+                    open_daemon_connection(state_dir / SOCKET_FILENAME), timeout=2
+                )
+            except (TimeoutError, OSError) as exc:
+                raise ConfigError("drongod is unavailable (--require-daemon).") from exc
+            await DaemonFrameWriter(writer).close()
         session.attach(send_to_client=client_writer.write_message)
         await run_stub_session(client_reader, client_writer, session)
         return EXIT_OK

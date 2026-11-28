@@ -556,7 +556,7 @@ class RemoteUpstream:
             return
         if event not in (_SSE_EVENT_MESSAGE, None):
             write_diagnostic(
-                f"dropped SSE event {event!r}",
+                "dropped unrecognized SSE event",
                 stderr=self._stderr,
             )
             return

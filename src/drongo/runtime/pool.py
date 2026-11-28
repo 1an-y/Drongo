@@ -1,0 +1,248 @@
+"""Four-level instance pool state machine (SPEC-v0.3 §4).
+
+Pure bookkeeping: the pool keys come from `integrity.pool_key.derive_pool_key`
+(server_name + l1_launch_hash + secret_fingerprint_sha256 + isolation + dimension),
+and the upstream handles themselves are opaque objects created and closed by
+callers (the daemon composes process/transport there — `runtime` never imports
+them). Governance (approvals, UNKNOWN ledger, audit, FSM) stays per session by
+construction: each attached session keeps its own RuntimeSession; the pool only
+tracks attachments, in-flight calls, idle age, and the pool-level drift state.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from drongo.config import SUPPORTED_ISOLATION_MODES
+from drongo.integrity import ISOLATION_PER_SESSION, derive_pool_key
+
+
+class PoolKeyError(ValueError):
+    """A pool dimension value is missing or an isolation mode unknown (programming error)."""
+
+
+@dataclass(frozen=True, slots=True)
+class PoolIdentity:
+    """The inputs a pool key is derived from (recomputed by the daemon on attach)."""
+
+    server_name: str
+    l1_launch_hash: str
+    secret_fingerprint_sha256: str
+    isolation: str = ISOLATION_PER_SESSION
+    session_id: str | None = None
+    workspace_path: str | None = None
+    profile_name: str | None = None
+
+    def pool_key(self) -> str:
+        if self.isolation not in SUPPORTED_ISOLATION_MODES:
+            raise PoolKeyError(f"Unknown isolation mode {self.isolation!r}")
+        return derive_pool_key(
+            server_name=self.server_name,
+            l1_launch_hash=self.l1_launch_hash,
+            secret_fingerprint_sha256=self.secret_fingerprint_sha256,
+            isolation=self.isolation,
+            session_id=self.session_id,
+            workspace_path=self.workspace_path,
+            profile_name=self.profile_name,
+        )
+
+
+@dataclass
+class PoolEntry:
+    """One live upstream instance and everything the pool needs to police it."""
+
+    pool_key: str
+    identity: PoolIdentity
+    handle: Any  # opaque: the creator's upstream handle (stdio process / remote conn)
+    closer: Callable[[], Awaitable[None]]
+    attachments: int = 0
+    in_flight: int = 0
+    drift_locked: bool = False
+    idle_since_ms: float | None = None  # monotonic ms, set when attachments drop to 0
+
+    @property
+    def idle_reclaimable(self) -> bool:
+        return self.attachments == 0 and self.in_flight == 0
+
+
+@dataclass
+class PoolLease:
+    """One session's attachment to a pooled instance."""
+
+    entry: PoolEntry
+    _release: Callable[[], None]
+    _now: Callable[[], float]
+    released: bool = field(default=False, init=False)
+
+    def begin_call(self) -> None:
+        self.entry.in_flight += 1
+
+    def end_call(self) -> None:
+        self.entry.in_flight = max(0, self.entry.in_flight - 1)
+        if self.entry.idle_since_ms is None and self.entry.idle_reclaimable:
+            self.entry.idle_since_ms = self._now()
+
+    def release(self) -> None:
+        if self.released:
+            return
+        self.released = True
+        self._release()
+
+
+def _now_ms() -> float:
+    return time.monotonic() * 1000.0
+
+
+class InstancePool:
+    """Attachment-counted instance pool with idle reclaim and pool-level drift."""
+
+    def __init__(self, *, now_ms: Callable[[], float] | None = None) -> None:
+        self._entries: dict[str, PoolEntry] = {}
+        self._now_ms = now_ms or _now_ms
+        self._creating: dict[str, asyncio.Task[PoolEntry]] = {}
+        self._closing: set[asyncio.Task[None]] = set()
+        self._close_failed = False
+
+    # -- attach / release --------------------------------------------------------
+
+    async def attach(
+        self,
+        identity: PoolIdentity,
+        factory: Callable[[str], Awaitable[tuple[Any, Callable[[], Awaitable[None]]]]],
+    ) -> tuple[PoolLease, bool]:
+        pool_key = identity.pool_key()
+        entry = self._entries.get(pool_key)
+        created = False
+        if entry is None:
+            task = self._creating.get(pool_key)
+            if task is None:
+                task = asyncio.create_task(self._create(pool_key, identity, factory))
+                self._creating[pool_key] = task
+                task.add_done_callback(self._creation_done)
+                created = True
+            entry = await asyncio.shield(task)
+        if entry.drift_locked:
+            raise PoolDriftLockedError(pool_key)
+        entry.idle_since_ms = None
+        entry.attachments += 1
+        lease = PoolLease(entry, self._make_release(entry), self._now_ms)
+        return lease, created
+
+    async def _create(self, key, identity, factory) -> PoolEntry:
+        try:
+            handle, closer = await factory(key)
+            entry = PoolEntry(
+                key, identity, handle, closer, idle_since_ms=self._now_ms()
+            )
+            self._entries[key] = entry
+            return entry
+        finally:
+            self._creating.pop(key, None)
+
+    @staticmethod
+    def _creation_done(task: asyncio.Task[PoolEntry]) -> None:
+        if not task.cancelled():
+            task.exception()
+
+    def _make_release(self, entry: PoolEntry) -> Callable[[], None]:
+        def release() -> None:
+            entry.attachments -= 1
+            if entry.attachments == 0:
+                if (
+                    entry.drift_locked
+                    or entry.identity.isolation == ISOLATION_PER_SESSION
+                ):
+                    self.discard(entry)
+                elif entry.idle_reclaimable:
+                    entry.idle_since_ms = self._now_ms()
+
+        return release
+
+    def mark_drift(self, entry: PoolEntry) -> None:
+        entry.drift_locked = True
+        if entry.attachments == 0:
+            self.discard(entry)
+
+    # -- reclaim -------------------------------------------------------------------
+
+    def reap_idle(self, idle_ttl_ms: float) -> list[str]:
+        """Close instances with no attachments, no in-flight calls, and idle for
+        longer than the TTL. Returns the reaped pool keys."""
+        now = self._now_ms()
+        reaped: list[str] = []
+        for key, entry in list(self._entries.items()):
+            if not entry.idle_reclaimable or entry.idle_since_ms is None:
+                continue
+            if now - entry.idle_since_ms >= idle_ttl_ms:
+                self.discard(entry)
+                reaped.append(key)
+        return reaped
+
+    def start_idle(self, entry: PoolEntry) -> None:
+        if entry.idle_since_ms is None and entry.idle_reclaimable:
+            entry.idle_since_ms = self._now_ms()
+
+    def entries(self) -> tuple[PoolEntry, ...]:
+        return tuple(self._entries.values())
+
+    def discard(self, entry: PoolEntry) -> None:
+        if self._entries.get(entry.pool_key) is not entry:
+            return
+        del self._entries[entry.pool_key]
+        task = asyncio.create_task(self._close(entry))
+        self._closing.add(task)
+        task.add_done_callback(self._close_done)
+
+    def _close_done(self, task: asyncio.Task[None]) -> None:
+        self._closing.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            self._close_failed = True
+
+    @staticmethod
+    async def _close(entry: PoolEntry) -> None:
+        await entry.closer()
+
+    async def close(self) -> None:
+        await asyncio.gather(*self._creating.values(), return_exceptions=True)
+        for entry in self.entries():
+            self.discard(entry)
+        await asyncio.gather(*self._closing, return_exceptions=True)
+        if self._close_failed:
+            raise OSError("A pooled upstream could not be reclaimed")
+
+    # -- introspection -----------------------------------------------------------
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        rows = []
+        for key, entry in sorted(self._entries.items()):
+            rows.append(
+                {
+                    "pool_key": key,
+                    "server": entry.identity.server_name,
+                    "isolation": entry.identity.isolation,
+                    "attachments": entry.attachments,
+                    "in_flight": entry.in_flight,
+                    "drift_locked": entry.drift_locked,
+                    "idle_for_ms": (
+                        None
+                        if entry.idle_since_ms is None
+                        else max(0.0, self._now_ms() - entry.idle_since_ms)
+                    ),
+                }
+            )
+        return rows
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
+class PoolDriftLockedError(Exception):
+    """Attach refused: the pooled instance is drift-locked (SPEC-v0.3 §4.4)."""
+
+    def __init__(self, pool_key: str) -> None:
+        super().__init__(f"pooled instance is drift-locked: {pool_key}")
+        self.pool_key = pool_key

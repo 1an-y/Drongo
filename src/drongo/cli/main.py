@@ -1,4 +1,5 @@
-"""CLI entrypoint and command dispatch (init, import, trust, lock, plan, sync, verify, tokens, wrap, audit, hub)."""
+"""CLI entrypoint and command dispatch (init, import, trust, lock, plan, sync, verify,
+tokens, wrap, audit, daemon, hub)."""
 
 from __future__ import annotations
 
@@ -10,8 +11,18 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from drongo import __version__
-from drongo.cli.approve_cmd import run_approve_decision, run_approve_list, run_approve_watch
+from drongo.cli.approve_cmd import (
+    run_approve_decision,
+    run_approve_list,
+    run_approve_watch,
+)
 from drongo.cli.audit import run_audit
+from drongo.cli.daemon import (
+    run_daemon_reload,
+    run_daemon_start,
+    run_daemon_status,
+    run_daemon_stop,
+)
 from drongo.cli.import_cmd import run_import
 from drongo.cli.lock import run_lock
 from drongo.cli.plan import run_plan
@@ -184,6 +195,34 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="User-level profile cap (P_user); the workspace config can only narrow it.",
     )
+    wrap_parser.add_argument(
+        "--standalone",
+        action="store_true",
+        dest="standalone",
+        help="Run the self-contained proxy; never attach to drongod.",
+    )
+    wrap_parser.add_argument(
+        "--require-daemon",
+        action="store_true",
+        dest="require_daemon",
+        help="Attach to drongod or fail (exit 3); never fall back to standalone.",
+    )
+
+    daemon_parser = subparsers.add_parser(
+        "daemon",
+        help="Control the drongod local daemon (v0.3).",
+    )
+    daemon_sub = daemon_parser.add_subparsers(dest="daemon_command", required=True)
+    daemon_start_parser = daemon_sub.add_parser("start", help="Start drongod in the foreground.")
+    daemon_start_parser.add_argument(
+        "--detach",
+        action="store_true",
+        dest="detach",
+        help="Run in the background; writes drongod.pid (0600).",
+    )
+    daemon_sub.add_parser("stop", help="Gracefully stop drongod and reclaim every pooled upstream.")
+    daemon_sub.add_parser("status", help="Show run state and pooled instances.")
+    daemon_sub.add_parser("reload", help="Re-read drongo.yaml; new servers lazy-create their pools.")
 
     audit_parser = subparsers.add_parser(
         "audit",
@@ -497,7 +536,31 @@ def run_cli(
                 profile=args.profile,
             )
 
+        if args.command == "daemon":
+            if args.daemon_command == "start":
+                return run_daemon_start(
+                    drongo_home=drongo_home,
+                    state_dir=state_dir,
+                    env=env,
+                    cwd=cwd,
+                    detach=bool(args.detach),
+                )
+            if args.daemon_command == "stop":
+                return run_daemon_stop(state_dir=state_dir)
+            if args.daemon_command == "status":
+                return run_daemon_status(state_dir=state_dir)
+            if args.daemon_command == "reload":
+                return run_daemon_reload(state_dir=state_dir)
+            raise ConfigError(f"Unsupported command: {args.command}")
+
         if args.command == "wrap":
+            if args.standalone and args.require_daemon:
+                raise ConfigError(
+                    "--standalone and --require-daemon are mutually exclusive."
+                )
+            daemon_mode = (
+                "require" if args.require_daemon else "standalone" if args.standalone else "auto"
+            )
             return asyncio.run(
                 run_wrap(
                     drongo_home=drongo_home,
@@ -505,6 +568,7 @@ def run_cli(
                     env=env,
                     server_name=args.server,
                     profile=args.profile,
+                    daemon_mode=daemon_mode,
                 )
             )
 

@@ -5,11 +5,17 @@ from __future__ import annotations
 import asyncio
 import copy
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from drongo.protocol.errors import InvalidJsonRpcError
-from drongo.protocol.jsonrpc import JsonRpcId, JsonRpcMessage, MessageKind, is_valid_jsonrpc_id
+from drongo.protocol.jsonrpc import (
+    JsonRpcId,
+    JsonRpcMessage,
+    MessageKind,
+    is_valid_jsonrpc_id,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,8 +37,9 @@ class InternalRequestEntry:
 class RequestRegistry:
     """Monotonically translates all upstream IDs with physical client/internal separation."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, allocate_upstream_id: Callable[[], int] | None = None) -> None:
         self._next_upstream_id: int = 1
+        self._shared_allocator = allocate_upstream_id
         self._client_by_upstream: dict[int, ClientRequestEntry] = {}
         self._upstream_by_client_key: dict[tuple[type, JsonRpcId], int] = {}
         self._internal_by_upstream: dict[int, InternalRequestEntry] = {}
@@ -46,6 +53,8 @@ class RequestRegistry:
         return len(self._internal_by_upstream)
 
     def _allocate_upstream_id(self) -> int:
+        if self._shared_allocator is not None:
+            return self._shared_allocator()
         uid = self._next_upstream_id
         self._next_upstream_id += 1
         return uid
