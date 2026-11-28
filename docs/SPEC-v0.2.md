@@ -215,7 +215,7 @@ CREATE INDEX idx_exec_unknown ON tool_executions(server_name, tool_name, args_jc
 4. 同 `(server_name, tool_name, args_jcs_sha256)` 存在未解决的 `UNKNOWN`：返回 `-32010`，不创建审批单（不拿一件注定被拦的事去打扰人）。
 5. 策略为 `REQUIRE_APPROVAL`：创建审批单并挂起该调用；策略为 `ALLOW`：直接进入 §6.1 的派发事务。
 
-`arguments` 缺省时按空对象 `{}` 计算 `args_jcs_sha256`。参数不是 JSON 对象、或含无法做 RFC 8785 规范化的值时，调用本地拒绝并返回 `-32602`（`INVALID_PARAMS`），不创建审批单。
+`arguments` 缺省时按空对象 `{}` 计算 `args_jcs_sha256`。参数不是 JSON 对象、或含无法做 RFC 8785 规范化的值时，调用本地拒绝并返回 `-32602`（`INVALID_PARAMS`）。该规则对**所有**派发调用一致生效——`ALLOW` 与经审批的 `REQUIRE_APPROVAL` 流的台账键依赖同一摘要，审批单自然也无从创建。
 
 ### 5.2 审批单与强绑定（防 TOCTOU）
 
@@ -296,7 +296,7 @@ CAS 命中者胜出，且只有一个能命中：
 
 ### 6.2 回包收口
 
-收到上游响应后立即更新记录：JSON-RPC `result`（无论 MCP 层 `isError` 取值，副作用都已发生）→ `COMPLETED`；JSON-RPC `error` → `FAILED` 并写入 `error_code`；两者都写 `finished_at`。提交事务后、写入 `stdin` 之前就确认传输已关闭而未写出 → `FAILED`。其余无法确认是否写出的情形保持 `DISPATCHED`，交由崩溃清扫裁决。
+收到上游响应后立即更新记录：JSON-RPC `result`（无论 MCP 层 `isError` 取值，副作用都已发生）→ `COMPLETED`；JSON-RPC `error` → `FAILED` 并写入 `error_code`；两者都写 `finished_at`。提交事务后、写入 `stdin` 之前就确认传输已关闭而未写出 → `FAILED`。其余无法确认是否写出的情形保持 `DISPATCHED`，交由崩溃清扫裁决。客户端发来 `notifications/cancelled` 取消在途调用时，上游可能已经执行，台账同样保守保持 `DISPATCHED`，由清扫裁决。
 
 ### 6.3 崩溃清扫
 

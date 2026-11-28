@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.0]
+
+- Three-state tool policy: `require_approval` in profiles and `extra_require_approval` in workspace configs, judged after explicit deny and before explicit allow, with workspace overrides only ever tightening permissions.
+- One-shot approval queue in a private SQLite ledger (`state.db`, WAL, `0600`) shared by the proxy and the terminal: `drongo approve list`, `allow`, `deny`, and interactive `watch`, with a watchdog that denies by default and CAS-serialized decisions so a human and a timeout race to exactly one outcome.
+- Approvals bind the session, the verified tool definition hash, and the RFC 8785 arguments hash; argument previews are redacted and capped at 512 characters, and no plaintext parameters reach the ledger or the audit log.
+- Crash replay protection: every forwarded call is ledgered `DISPATCHED` before its frame reaches the upstream and closed `COMPLETED`/`FAILED` on the response; after a crash the record becomes `UNKNOWN` and identical retries are refused with `-32010` until `drongo state resolve` records the human verification.
+- Egress redaction replaces injected secret values and their Base64/URL-encoding variants in `tools/call` responses with `[REDACTED:SECRET:KEY_NAME]`, audited by key name and count.
+- New CLI surfaces `drongo approve list/allow/deny/watch` and `drongo state list/resolve`; error codes `-32006` (`APPROVAL_DENIED`/`APPROVAL_TIMEOUT`) and `-32010` (`EXECUTION_STATE_UNKNOWN`) enabled.
+- Golden Tests GT-31 through GT-45 covering tri-state precedence, workspace tightening, approval races, SIGKILL crash sweeps, ledger corruption fail-closed behavior, egress redaction, and v0.1.0 upgrade compatibility.
+
 ## [0.1.0]
 
 - Declarative server and client configuration, workspace trust, profile intersection, and default-deny tool policy.
@@ -9,3 +19,6 @@
 - Format-preserving sync for Codex TOML, Claude Code JSON, and VS Code JSONC, with ownership and concurrent-edit checks, private backups, journaled recovery, and rollback.
 - Client import with secret references and redacted integrity and sync plans. `sync` defaults to all enabled clients and reports launch fields it clears during explicit adoption.
 - Apache-2.0 packaging, Linux and macOS CI on Python 3.12 and 3.13, isolated wheel smoke tests, and Trusted Publishing workflows for TestPyPI and PyPI.
+
+[0.2.0]: https://github.com/1an-y/Drongo/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/1an-y/Drongo/releases/tag/v0.1.0

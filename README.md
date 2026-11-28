@@ -8,7 +8,7 @@
 
 **Unify · Verify · Protect**
 
-Drongo is a declarative Model Context Protocol (MCP) control plane and runtime security gateway. Define your upstream servers once, sync their proxy entries to Codex, Claude Code, and VS Code, and enforce the same tool policy when each client calls them. v0.1 supports stdio servers on Linux and macOS and requires Python 3.12 or later.
+Drongo is a declarative Model Context Protocol (MCP) control plane and runtime security gateway. Define your upstream servers once, sync their proxy entries to Codex, Claude Code, and VS Code, and enforce the same tool policy when each client calls them. v0.2 adds stateful governance on top of that static policy: tools can require a one-shot human approval, non-idempotent calls survive a crash without blind retries, and injected secrets are masked on their way out. stdio servers on Linux and macOS; Python 3.12 or later.
 
 ## Quick start
 
@@ -105,6 +105,50 @@ drongo verify
 drongo tokens
 ```
 
+## Stateful governance
+
+v0.2 turns the static allow-list into a three-state policy. `require_approval` in a profile grants a tool conditionally: every call needs a one-shot human approval, while `extra_require_approval` in a workspace `.drongo.yaml` can only tighten what the user already allows. An approval binds the session, the verified tool definition, and the exact arguments; a watchdog denies by default when nobody answers in time.
+
+```yaml
+profiles:
+  default:
+    description: Read-only, writes need a human
+    servers: [filesystem]
+    allow: ["filesystem.read_*"]
+    deny: []
+    require_approval: ["filesystem.write_*"]
+```
+
+Review and decide the queue from any terminal -- no desktop, no daemon.
+
+```sh
+drongo approve list
+```
+
+```sh
+drongo approve allow APPROVAL_ID --reason "verified the target path"
+```
+
+```sh
+drongo approve deny APPROVAL_ID --reason "not on this machine"
+```
+
+```sh
+drongo approve watch
+```
+
+Every forwarded call is recorded in a private SQLite ledger before it reaches the upstream. If the proxy dies mid-call, the record becomes `UNKNOWN` on the next start and the same arguments are refused until you check the external system and resolve the record -- a crash can never turn into a blind retry.
+
+```sh
+drongo state list
+```
+
+```sh
+drongo state resolve EXEC_ID --note "branch was never deleted"
+```
+
+Tool responses are also scanned on their way back: values Drongo injected as secrets (and their Base64 or URL-encoding variants) are replaced with `[REDACTED:SECRET:KEY_NAME]` before the client ever sees them.
+
 ## Architecture and boundaries
 
 - **Unify.** The control plane manages user configuration, workspace trust, lockfiles, and client sync. Client entries launch `drongo wrap <server>`. Each workspace policy is bounded by the user's configured permissions.
@@ -117,10 +161,13 @@ drongo tokens
 - `version_pinned` covers the declared package version. It does **not** pin transitive dependencies or certify the package's code.
 - Online probes by `plan`, `lock`, and `verify` execute upstream code. Drongo requires trust for probing. Review the command before authorizing it with `drongo trust server`.
 - Client sync uses atomic replacement per file and a recovery journal across files. Other applications can still edit those files independently.
+- An approval is not a semantic review: it confirms the tool, the verified definition, and the exact arguments once. It does **not** judge whether the call is a good idea, and an approved call that has been sent cannot be recalled.
+- Crash recovery is conservative, not exactly-once: a call that died between the ledger write and the upstream write is blocked as `UNKNOWN` even if it never executed, and resolving it cannot undo a side effect that did happen.
+- Egress redaction matches the injected secret values and common encodings exactly. It does **not** catch split values, custom encodings, or credentials Drongo never held, and it does not constrain what an upstream sends directly to the network.
 
 ## Documentation
 
-- [Technical specification](docs/SPEC-v0.1.md)
+- [Technical specification](docs/SPEC-v0.1.md) and the [v0.2 increment](docs/SPEC-v0.2.md)
 - [Architecture](docs/ARCHITECTURE.md) and [threat model](docs/THREAT_MODEL.md)
 - [Acceptance tests](docs/ACCEPTANCE_TESTS.md)
 - [Changelog](CHANGELOG.md)
