@@ -113,9 +113,22 @@ class ApprovalLedger(ABC):
         created_at: str,
         expires_at: str,
         exec_id: str | None = None,
+        lease_eligible: bool = False,
+        path_prefix_hash: str | None = None,
     ) -> None:
         """Insert a PENDING approval; with `exec_id`, the ledger's PREPARED record is
         created in the same transaction."""
+
+    @abstractmethod
+    def find_lease(
+        self, *, session_id: str, server_name: str, tool_name: str, l3_tool_hash: str,
+        path_hashes: tuple[str, ...],
+    ) -> str | None:
+        """Return a currently eligible lease ID."""
+
+    @abstractmethod
+    def invalidate_server_leases(self, server_name: str) -> None:
+        """Revoke leases and invalidate grant candidates for a server."""
 
     @abstractmethod
     def decide_approval(

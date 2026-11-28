@@ -274,6 +274,12 @@ def _parse_defaults(
         field_name="defaults.audit_log",
     )
 
+    max_lease_ttl_ms = _require_positive_int(
+        defaults_map.get("max_lease_ttl_ms", DEFAULT_MAX_LEASE_TTL_MS),
+        field_name="defaults.max_lease_ttl_ms",
+    )
+    if max_lease_ttl_ms > 2**31 - 1:
+        raise ConfigError("Field 'defaults.max_lease_ttl_ms' exceeds 2147483647.")
     return DefaultsConfig(
         profile=profile,
         on_unknown_tool=on_unknown_tool,
@@ -283,10 +289,7 @@ def _parse_defaults(
         approval_timeout_ms=approval_timeout_ms,
         audit_log_raw=audit_log_raw,
         audit_log=Path(audit_log_expanded),
-        max_lease_ttl_ms=_require_positive_int(
-            defaults_map.get("max_lease_ttl_ms", DEFAULT_MAX_LEASE_TTL_MS),
-            field_name="defaults.max_lease_ttl_ms",
-        ),
+        max_lease_ttl_ms=max_lease_ttl_ms,
     )
 
 

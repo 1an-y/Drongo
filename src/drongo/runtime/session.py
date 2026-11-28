@@ -13,6 +13,7 @@ import asyncio
 import json
 import math
 import time
+from hashlib import sha256
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -37,6 +38,7 @@ from drongo.policy import (
     evaluate_effective,
 )
 from drongo.policy.discovery import DEFINITIONS, DESCRIBE, visible_discovery_tools
+from drongo.policy.parameters import lexical_path
 from drongo.protocol import (
     JSONRPC_INTERNAL_ERROR,
     JSONRPC_INVALID_PARAMS,
@@ -383,6 +385,8 @@ class RuntimeSession:
             self._begin_verification("list_changed")
         elif self._state.is_verifying:
             # Never a concurrent probe: just mark the running verification dirty.
+            if isinstance(self._store, ApprovalLedger):
+                self._store.invalidate_server_leases(self.server_name)
             self._state.reverify_dirty = True
             self._audit("LIST_CHANGED", action="dirty", mode=self._list_changed_mode)
         else:
@@ -540,10 +544,11 @@ class RuntimeSession:
                 "tool is not in the locked L3 manifest", tool=tool_name,
             )
         ledger = self._store if isinstance(self._store, ApprovalLedger) else None
-        if decision.action is DecisionAction.REQUIRE_APPROVAL:
-            # One-shot human approval; answered later, without blocking the session.
+        needs_approval = decision.action is DecisionAction.REQUIRE_APPROVAL
+        if needs_approval and ledger is None:
             return self._approval_flow(message, tool_name, ledger, governed=governed)
 
+        lease_id = None
         if ledger is not None:
             # ALLOW flow: the pre-dispatch transaction goes first -- only a committed
             # DISPATCHED record lets the frame reach the upstream (SPEC-v0.2 §6.1).
@@ -554,19 +559,38 @@ class RuntimeSession:
                 args_jcs_sha256 = jcs_sha256(arguments)
             except Exception:
                 return self._invalid_arguments(message, "cannot be canonicalized")
-            exec_id, blocked_by = ledger.dispatch_execution(
-                session_id=self._session_id,
-                server_name=self.server_name,
-                tool_name=tool_name,
-                args_jcs_sha256=args_jcs_sha256,
-            )
+            lease_binding = {}
+            if needs_approval:
+                lease_binding = {
+                    "l3_tool_hash": self._lock_entry.l3_tools[tool_name],
+                    "path_hashes": self._lease_path_hashes(arguments),
+                }
+                lease_id = ledger.find_lease(
+                    session_id=self._session_id, server_name=self.server_name,
+                    tool_name=tool_name, **lease_binding,
+                )
+                if lease_id is None:
+                    return self._approval_flow(message, tool_name, ledger, governed=governed)
+            try:
+                exec_id, blocked_by = ledger.dispatch_execution(
+                    session_id=self._session_id,
+                    server_name=self.server_name,
+                    tool_name=tool_name,
+                    args_jcs_sha256=args_jcs_sha256,
+                    lease_id=lease_id,
+                    **lease_binding,
+                )
+            except ApprovalRaceLostError:
+                if lease_id is None:
+                    raise
+                return self._approval_flow(message, tool_name, ledger, governed=governed)
             if blocked_by is not None:
                 return self._execution_unknown(message, tool_name, blocked_by)
             self._inflight[message.id] = (exec_id, tool_name)
 
-        self._audit(
-            "TOOL_CALL_ALLOWED", outcome=OUTCOME_ALLOWED, method=message.method, tool=tool_name
-        )
+        fields = {} if lease_id is None else {"lease_id": lease_id}
+        self._audit("TOOL_CALL_ALLOWED", outcome=OUTCOME_ALLOWED, method=message.method,
+                    tool=tool_name, **fields)
         return None  # forward through the bridge (ID translation)
 
     def _discovery_response(self, message: JsonRpcMessage, name: str) -> dict[str, Any]:
@@ -633,6 +657,23 @@ class RuntimeSession:
             detail = f"tools/call arguments {why}"
         return make_error_response(message.id, JSONRPC_INVALID_PARAMS, detail)
 
+    def _lease_path_hashes(self, arguments: dict[str, Any]) -> tuple[str, ...]:
+        path = arguments.get("path")
+        if not isinstance(path, str) or len(path) > 4096:
+            return ()
+        parts = lexical_path(path, self._workspace)
+        if parts is None:
+            return ()
+        digest = sha256(b"drongo-lease-path-v1\x00")
+        hashes = [digest.hexdigest()]
+        try:
+            for part in parts:
+                digest.update(b"/" + part.encode("utf-8"))
+                hashes.append(digest.hexdigest())
+        except UnicodeError:
+            return ()
+        return tuple(hashes)
+
     def _execution_unknown(
         self, message: JsonRpcMessage, tool_name: str, blocked_by: str
     ) -> dict[str, Any]:
@@ -697,6 +738,7 @@ class RuntimeSession:
         deadline = time.monotonic() + self._approval_timeout_ms / 1000.0
         generation = self._generation
         l3_tool_hash = self._approval_tool_hash(tool_name)
+        path_hashes = () if local else self._lease_path_hashes(arguments)
 
         ledger.record_approval(
             approval_id,
@@ -709,6 +751,8 @@ class RuntimeSession:
             created_at=created_at,
             expires_at=expires_at,
             exec_id=exec_id,
+            lease_eligible=not local,
+            path_prefix_hash=path_hashes[-1] if path_hashes else None,
         )
         self._audit(
             "APPROVAL_CREATED",

@@ -13,7 +13,9 @@ from pathlib import Path
 from drongo import __version__
 from drongo.cli.approve_cmd import (
     run_approve_decision,
+    run_approve_leases,
     run_approve_list,
+    run_approve_revoke,
     run_approve_watch,
 )
 from drongo.cli.audit import run_audit
@@ -266,6 +268,13 @@ def build_parser() -> argparse.ArgumentParser:
     approve_allow_parser.add_argument(
         "--reason", default=None, metavar="TEXT", help="Why it was approved (max 1000 characters)."
     )
+    approve_allow_parser.add_argument("--lease", metavar="SESSION_OR_DURATION")
+    approve_allow_parser.add_argument("--lease-scope", choices=("tool", "path_prefix"))
+    approve_leases_parser = approve_sub.add_parser("leases", help="List active approval leases.")
+    approve_leases_parser.add_argument("--json", dest="as_json", action="store_true")
+    approve_revoke_parser = approve_sub.add_parser("revoke", help="Revoke one lease or all leases.")
+    approve_revoke_parser.add_argument("lease_id", nargs="?")
+    approve_revoke_parser.add_argument("--all", dest="all_leases", action="store_true")
     approve_deny_parser = approve_sub.add_parser(
         "deny",
         help="Refuse a pending call; the client gets -32006.",
@@ -486,11 +495,22 @@ def run_cli(
                 return run_approve_list(state_dir=state_dir, as_json=bool(args.as_json))
             if args.approve_command == "watch":
                 return run_approve_watch(state_dir=state_dir)
+            if args.approve_command == "leases":
+                return run_approve_leases(state_dir=state_dir, as_json=bool(args.as_json))
+            if args.approve_command == "revoke":
+                return run_approve_revoke(
+                    state_dir=state_dir, lease_id=args.lease_id, all_leases=args.all_leases,
+                )
+            lease = getattr(args, "lease", None)
             return run_approve_decision(
                 state_dir=state_dir,
                 approval_id=args.approval_id,
                 decision="APPROVED" if args.approve_command == "allow" else "DENIED",
                 reason=args.reason,
+                lease=lease,
+                lease_scope=getattr(args, "lease_scope", None),
+                **({"max_lease_ttl_ms": load_config(drongo_home / "drongo.yaml", env=env).defaults.max_lease_ttl_ms}
+                   if lease is not None else {}),
             )
 
         if args.command == "trust":

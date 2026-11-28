@@ -99,7 +99,18 @@ async def test_gt60_v02_upgrade(sandbox: DrongoSandbox, spawn_log: list) -> None
             assert state["executions"][0]["exec_id"] == "legacy-unknown"
             assert state["executions"][0]["state"] == "UNKNOWN"
 
-    assert _snapshot_history(database) == history_before
+    migrated = _snapshot_history(database)
+    assert migrated["migrations"][:1] == history_before["migrations"]
+    assert [row[0] for row in migrated["migrations"]] == [1, 2]
+    schema_after = {name: (kind, sql) for kind, name, sql in migrated["schema"]}
+    for kind, name, sql in history_before["schema"]:
+        if name == "tool_executions":
+            original, ending = sql.rsplit(")", 1)
+            sql = original + ", lease_id TEXT REFERENCES approval_leases(lease_id))" + ending
+        assert schema_after[name] == (kind, sql)
+    for record in ("session", "approval"):
+        assert migrated[record] == history_before[record]
+    assert migrated["execution"] == (*history_before["execution"], None)
     baseline = len(spawn_log)
     async with wrapped(sandbox) as proxy:
         assert set(await proxy.reach_ready()) == {"echo_env", "read_file", "write_file"}
@@ -151,7 +162,7 @@ async def test_gt60_v02_upgrade(sandbox: DrongoSandbox, spawn_log: list) -> None
         ("write_file", {"path": "approved.txt"}),
     ]
     assert files_before == {path: path.read_bytes() for path in preserved}
-    assert _snapshot_history(database) == history_before
+    assert _snapshot_history(database) == migrated
     assert database.stat().st_mode & 0o777 == 0o600
     assert all(
         not (sandbox.state_dir / f"drongod.{suffix}").exists()

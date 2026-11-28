@@ -38,7 +38,7 @@ from drongo.storage.state import (
 )
 
 STATE_DB_FILENAME = "state.db"
-SUPPORTED_SCHEMA_VERSION = 1
+SUPPORTED_SCHEMA_VERSION = 2
 #: Terminal execution records younger than this are kept (SPEC-v0.2 §6.5).
 EXECUTION_RETENTION_DAYS = 7
 BUSY_TIMEOUT_MS = 5000
@@ -109,7 +109,43 @@ _MIGRATION_V1 = (
     "CREATE INDEX idx_exec_unknown ON tool_executions(server_name, tool_name, args_jcs_sha256, state)",
 )
 
-_EXPECTED_COLUMNS: dict[str, frozenset[str]] = {
+_MIGRATION_V2 = (
+    """
+    CREATE TABLE lease_candidates (
+        approval_id TEXT PRIMARY KEY REFERENCES approvals(approval_id),
+        path_prefix_hash TEXT
+    )
+    """,
+    """
+    CREATE TABLE approval_leases (
+        lease_id TEXT PRIMARY KEY,
+        approval_id TEXT NOT NULL UNIQUE REFERENCES approvals(approval_id),
+        session_id TEXT REFERENCES sessions(session_id),
+        workspace_path TEXT NOT NULL,
+        server_name TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        l3_tool_hash TEXT NOT NULL,
+        scope TEXT NOT NULL CHECK (scope IN ('tool', 'path_prefix')),
+        path_prefix_hash TEXT,
+        created_at TEXT NOT NULL,
+        expires_at TEXT,
+        revoked_at TEXT,
+        CHECK ((session_id IS NULL) = (expires_at IS NOT NULL)),
+        CHECK ((path_prefix_hash IS NOT NULL) = (scope = 'path_prefix'))
+    )
+    """,
+    "CREATE INDEX idx_leases_binding ON approval_leases(server_name, tool_name, l3_tool_hash, workspace_path)",
+    "ALTER TABLE tool_executions ADD COLUMN lease_id TEXT REFERENCES approval_leases(lease_id)",
+    """
+    CREATE TRIGGER clear_decided_lease_candidate AFTER UPDATE OF status ON approvals
+    WHEN NEW.status <> 'PENDING'
+    BEGIN
+        DELETE FROM lease_candidates WHERE approval_id = NEW.approval_id;
+    END
+    """,
+)
+
+_V1_COLUMNS: dict[str, frozenset[str]] = {
     "sessions": frozenset(
         {"session_id", "server_name", "workspace_path", "profile_name", "fsm_state",
          "drift_reason", "pid", "started_at", "heartbeat_at", "closed_at"}
@@ -123,6 +159,16 @@ _EXPECTED_COLUMNS: dict[str, frozenset[str]] = {
         {"exec_id", "session_id", "approval_id", "server_name", "tool_name", "args_jcs_sha256",
          "state", "dispatched_at", "finished_at", "error_code", "resolution_note"}
     ),
+}
+_EXPECTED_COLUMNS = {
+    **_V1_COLUMNS,
+    "tool_executions": _V1_COLUMNS["tool_executions"] | {"lease_id"},
+    "lease_candidates": frozenset({"approval_id", "path_prefix_hash"}),
+    "approval_leases": frozenset({
+        "lease_id", "approval_id", "session_id", "workspace_path", "server_name",
+        "tool_name", "l3_tool_hash", "scope", "path_prefix_hash", "created_at",
+        "expires_at", "revoked_at",
+    }),
 }
 _OUR_TABLES = frozenset(_EXPECTED_COLUMNS)
 
@@ -252,7 +298,7 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
             "CREATE TABLE IF NOT EXISTS schema_migrations ("
             "version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
         )
-        for version, statements in ((SUPPORTED_SCHEMA_VERSION, _MIGRATION_V1),):
+        for version, statements in ((1, _MIGRATION_V1), (2, _MIGRATION_V2)):
             with self._immediate():
                 current = self._conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
                 if current is not None and current > SUPPORTED_SCHEMA_VERSION:
@@ -262,6 +308,8 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
                     )
                 if current is not None and current >= version:
                     continue
+                if current == 1:
+                    self._verify_schema(schema_version=1)
                 for statement in statements:
                     self._conn.execute(statement)
                 self._conn.execute(
@@ -286,24 +334,27 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
                 f"'{self.db_path}' has Drongo tables but no schema_migrations record; refusing to touch it."
             )
 
-    def _verify_schema(self) -> None:
+    def _verify_schema(self, *, schema_version: int = SUPPORTED_SCHEMA_VERSION) -> None:
         """The recorded version must match the expected tables and columns exactly; anything
         else is a tampered or partially written database."""
         assert self._conn is not None
         tables = {row[0] for row in self._conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        versions = [row[0] for row in self._conn.execute("SELECT version FROM schema_migrations")]
-        if max(versions) > SUPPORTED_SCHEMA_VERSION:
+        versions = [row[0] for row in self._conn.execute("SELECT version FROM schema_migrations ORDER BY version")]
+        if versions and versions[-1] > SUPPORTED_SCHEMA_VERSION:
             raise StateStoreError(
                 f"'{self.db_path}' was written by a newer Drongo "
                 f"(schema version {max(versions)} > {SUPPORTED_SCHEMA_VERSION}); refusing to open it."
             )
-        missing = _OUR_TABLES - tables
+        if versions != list(range(1, schema_version + 1)):
+            raise StateStoreError(f"'{self.db_path}' has an invalid schema migration history.")
+        expected_columns = _V1_COLUMNS if schema_version == 1 else _EXPECTED_COLUMNS
+        missing = expected_columns.keys() - tables
         if missing:
             raise StateStoreError(
                 f"'{self.db_path}' claims schema version {max(versions)} but misses {sorted(missing)}; "
                 "refusing to touch it."
             )
-        for table, expected in _EXPECTED_COLUMNS.items():
+        for table, expected in expected_columns.items():
             present = {row[1] for row in self._conn.execute(f"PRAGMA table_info({table})")}
             if present != expected:
                 raise StateStoreError(
@@ -415,6 +466,11 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
                         session_id,
                     ),
                 )
+                if cursor.rowcount and transition.to_state in {"REVERIFYING", "DRIFT_LOCKED"}:
+                    server_name = conn.execute(
+                        "SELECT server_name FROM sessions WHERE session_id = ?", (session_id,),
+                    ).fetchone()[0]
+                    self._invalidate_server_leases(conn, server_name)
         if cursor.rowcount == 0:
             raise KeyError(f"Unknown or already closed session id '{session_id}'.")
 
@@ -495,6 +551,8 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
         created_at: str,
         expires_at: str,
         exec_id: str | None = None,
+        lease_eligible: bool = False,
+        path_prefix_hash: str | None = None,
     ) -> None:
         """Insert a PENDING approval; with `exec_id`, the ledger's PREPARED record is
         created in the same transaction, as SPEC-v0.2 §6.1 requires."""
@@ -515,6 +573,11 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
                         "server_name, tool_name, args_jcs_sha256, state) "
                         "VALUES (?, ?, ?, ?, ?, ?, 'PREPARED')",
                         (exec_id, session_id, approval_id, server_name, tool_name, args_jcs_sha256),
+                    )
+                if lease_eligible:
+                    conn.execute(
+                        "INSERT INTO lease_candidates (approval_id, path_prefix_hash) VALUES (?, ?)",
+                        (approval_id, path_prefix_hash),
                     )
 
     def decide_approval(
@@ -551,6 +614,111 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
                     (moment, approval_id),
                 )
         return cursor.rowcount > 0
+
+    def grant_lease(
+        self, approval_id: str, *, duration_ms: int | None, scope: str,
+        decision_reason: str | None = None,
+    ) -> str | None:
+        """Approve one pending call and grant its lease in the same transaction."""
+        if scope not in {"tool", "path_prefix"}:
+            raise SyncUsageError("Unknown lease scope.")
+        if duration_ms is not None and (type(duration_ms) is not int or duration_ms <= 0):
+            raise SyncUsageError("Invalid lease duration.")
+        with self._translated(), self._immediate() as conn:
+            now = _utc_now()
+            row = conn.execute(
+                "SELECT a.session_id, s.workspace_path, a.server_name, a.tool_name, "
+                "a.l3_tool_hash, c.path_prefix_hash FROM approvals a "
+                "JOIN sessions s USING (session_id) JOIN lease_candidates c USING (approval_id) "
+                "WHERE a.approval_id = ? AND a.status = 'PENDING' AND a.expires_at > ? "
+                "AND s.fsm_state = 'READY' AND s.closed_at IS NULL",
+                (approval_id, now),
+            ).fetchone()
+            if row is None:
+                return None
+            session, workspace, server, tool, l3, path_hash = row
+            if scope == "path_prefix" and path_hash is None:
+                raise SyncUsageError("A path-prefix lease requires a valid top-level path argument.")
+            lease_id = uuid.uuid4().hex
+            expires = (
+                None if duration_ms is None else
+                _format_timestamp(_parse_timestamp(now) + timedelta(milliseconds=duration_ms))
+            )
+            conn.execute(
+                "INSERT INTO approval_leases VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+                (lease_id, approval_id, session if duration_ms is None else None, workspace,
+                 server, tool, l3, scope, path_hash if scope == "path_prefix" else None, now, expires),
+            )
+            conn.execute(
+                "UPDATE approvals SET status = 'APPROVED', decided_at = ?, "
+                "decided_by = 'cli', decision_reason = ? WHERE approval_id = ?",
+                (now, decision_reason, approval_id),
+            )
+            return lease_id
+
+    def list_leases(self) -> list[dict[str, Any]]:
+        with self._translated():
+            cursor = self._require_conn().execute(
+                "SELECT l.lease_id, l.session_id, l.workspace_path, l.server_name, l.tool_name, "
+                "l.l3_tool_hash, l.scope, l.created_at, l.expires_at FROM approval_leases l "
+                "LEFT JOIN sessions s ON l.session_id = s.session_id "
+                "WHERE l.revoked_at IS NULL AND ((l.expires_at > ?) OR "
+                "(l.session_id IS NOT NULL AND s.closed_at IS NULL)) "
+                "ORDER BY l.created_at, l.lease_id", (_utc_now(),)
+            )
+            keys = tuple(column[0] for column in cursor.description)
+            return [dict(zip(keys, row, strict=True)) for row in cursor]
+
+    def revoke_leases(self, lease_id: str | None = None) -> int:
+        with self._translated(), self._immediate() as conn:
+            return conn.execute(
+                "UPDATE approval_leases SET revoked_at = ? WHERE revoked_at IS NULL "
+                "AND (? IS NULL OR lease_id = ?)", (_utc_now(), lease_id, lease_id),
+            ).rowcount
+
+    def invalidate_server_leases(self, server_name: str) -> None:
+        with self._translated(), self._immediate() as conn:
+            self._invalidate_server_leases(conn, server_name)
+
+    @staticmethod
+    def _invalidate_server_leases(conn: sqlite3.Connection, server_name: str) -> None:
+        conn.execute(
+            "UPDATE approval_leases SET revoked_at = ? WHERE server_name = ? AND revoked_at IS NULL",
+            (_utc_now(), server_name),
+        )
+        conn.execute(
+            "DELETE FROM lease_candidates WHERE approval_id IN "
+            "(SELECT approval_id FROM approvals WHERE server_name = ?)", (server_name,),
+        )
+
+    def find_lease(
+        self, *, session_id: str, server_name: str, tool_name: str, l3_tool_hash: str,
+        path_hashes: tuple[str, ...],
+    ) -> str | None:
+        with self._translated():
+            return self._matching_lease(
+                self._require_conn(), session_id, server_name, tool_name, l3_tool_hash, path_hashes,
+            )
+
+    @staticmethod
+    def _matching_lease(
+        conn: sqlite3.Connection, session_id: str, server_name: str, tool_name: str,
+        l3_tool_hash: str, path_hashes: tuple[str, ...], *, lease_id: str | None = None,
+    ) -> str | None:
+        rows = conn.execute(
+            "SELECT l.lease_id, l.scope, l.path_prefix_hash FROM approval_leases l "
+            "JOIN sessions s ON l.workspace_path = s.workspace_path AND l.server_name = s.server_name "
+            "WHERE s.session_id = ? AND s.closed_at IS NULL AND s.fsm_state = 'READY' "
+            "AND l.server_name = ? AND l.tool_name = ? AND l.l3_tool_hash = ? "
+            "AND l.revoked_at IS NULL AND (? IS NULL OR l.lease_id = ?) "
+            "AND (l.session_id = ? OR (l.session_id IS NULL AND l.expires_at > ?)) "
+            "ORDER BY l.created_at, l.lease_id",
+            (session_id, server_name, tool_name, l3_tool_hash, lease_id, lease_id, session_id, _utc_now()),
+        )
+        return next(
+            (row[0] for row in rows if row[1] == "tool" or row[2] in path_hashes),
+            None,
+        )
 
     def cancel_session_approvals(
         self,
@@ -719,6 +887,9 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
         exec_id: str | None = None,
         approval_id: str | None = None,
         dispatched_at: str | None = None,
+        lease_id: str | None = None,
+        l3_tool_hash: str = "",
+        path_hashes: tuple[str, ...] = (),
     ) -> tuple[str, str | None]:
         """The pre-dispatch transaction of SPEC-v0.2 §6.1, atomically:
 
@@ -743,6 +914,14 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
                 ).fetchone()
                 if blocker is not None:
                     return exec_id or uuid.uuid4().hex, blocker[0]
+                if lease_id is not None and (
+                    session_id is None or exec_id is not None or approval_id is not None
+                    or self._matching_lease(
+                        conn, session_id, server_name, tool_name, l3_tool_hash,
+                        path_hashes, lease_id=lease_id,
+                    ) is None
+                ):
+                    raise ApprovalRaceLostError("Approval lease is no longer active for the call.")
                 if exec_id is None:
                     if session_id is None:
                         raise SyncUsageError(
@@ -751,11 +930,11 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
                     exec_id = uuid.uuid4().hex
                     conn.execute(
                         "INSERT INTO tool_executions (exec_id, session_id, approval_id, "
-                        "server_name, tool_name, args_jcs_sha256, state, dispatched_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, 'DISPATCHED', ?)",
+                        "server_name, tool_name, args_jcs_sha256, state, dispatched_at, lease_id) "
+                        "VALUES (?, ?, ?, ?, ?, ?, 'DISPATCHED', ?, ?)",
                         (
                             exec_id, session_id, approval_id,
-                            server_name, tool_name, args_jcs_sha256, moment,
+                            server_name, tool_name, args_jcs_sha256, moment, lease_id,
                         ),
                     )
                 else:
@@ -817,7 +996,7 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
             "exec_id": row[0], "session_id": row[1], "approval_id": row[2],
             "server_name": row[3], "tool_name": row[4], "args_jcs_sha256": row[5],
             "state": row[6], "dispatched_at": row[7], "finished_at": row[8],
-            "error_code": row[9], "resolution_note": row[10],
+            "error_code": row[9], "resolution_note": row[10], "lease_id": row[11],
         }
 
     def unknown_blockers(self, server_name: str, tool_name: str, args_jcs_sha256: str) -> list[dict[str, Any]]:
