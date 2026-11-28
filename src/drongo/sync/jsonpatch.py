@@ -29,8 +29,8 @@ from drongo.sync.jsonc import (
     Member,
     Node,
     Style,
-    dump_string,
     detect_style,
+    dump_string,
     line_indent,
     parse,
     render_inline,
@@ -101,6 +101,7 @@ class ObjectEditor:
         self.edits: list[Edit] = []
         self._intents: list[_SetIntent] = []
         self._removed: set[tuple[Path, str]] = set()
+        self._removed_tails: dict[Path, Node] = {}
         #: Insertions wait until `result()`, so that several members going into one
         #: object are placed together and in key order whatever order they were asked in.
         self._insertions: dict[Path, tuple[Node, dict[str, bytes]]] = {}
@@ -108,7 +109,8 @@ class ObjectEditor:
     def result(self) -> bytes:
         """The patched document: removals first, then insertions and updates."""
         if not self._direct:
-            data = splice(self.data, self.edits) if self.edits else self.data
+            edits = [*self.edits, *self._tail_separators()]
+            data = splice(self.data, edits) if edits else self.data
             if not self._intents:
                 return data
             root = parse(
@@ -204,27 +206,24 @@ class ObjectEditor:
         self._removed.add((obj.path, key))
 
         start = self._deletion_start(member)
-        if member.comma is not None:
-            separator = Edit(member.comma.start, member.comma.end, b"")
-            if separator in self.edits:
-                self.edits.remove(separator)
-            end = self._through_line_end(member.comma.end, start)
-            self.edits.append(Edit(start, end, self._retained_comments(start, end)))
-            return True
-
-        # Last member without a trailing comma: the comma that separates it goes too,
-        # unless that comma is already inside the previous member's own deletion.
-        if member.index > 0:
-            previous = obj.members[member.index - 1]
-            if (obj.path, previous.key) not in self._removed:
-                if previous.comma is None:
-                    raise JsoncError(
-                        "Malformed object: a member is missing its separator", previous.key_token.start
-                    )
-                self.edits.append(Edit(previous.comma.start, previous.comma.end, b""))
-        end = self._through_line_end(member.value.end, start)
+        if member.comma is None:
+            self._removed_tails[obj.path] = obj
+        end = member.comma.end if member.comma is not None else member.value.end
+        end = self._through_line_end(end, start)
         self.edits.append(Edit(start, end, self._retained_comments(start, end)))
         return True
+
+    def _tail_separators(self) -> list[Edit]:
+        """After a suffix is deleted, remove the separator on its surviving predecessor."""
+        edits = []
+        for path, obj in self._removed_tails.items():
+            last = next(
+                (member for member in reversed(obj.members) if (path, member.key) not in self._removed),
+                None,
+            )
+            if last is not None and last.comma is not None:
+                edits.append(Edit(last.comma.start, last.comma.end, b""))
+        return edits
 
     def _retained_comments(self, start: int, end: int) -> bytes:
         if not self._allow_comments:

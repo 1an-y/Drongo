@@ -63,14 +63,21 @@ class PolicyDecision:
     profile_name: str | None = None
 
 
-def evaluate_profile(profile: ProfilePolicy, server: str, tool: str) -> PolicyDecision:
+def evaluate_profile(
+    profile: ProfilePolicy, server: str, tool: str, *, virtual: bool = False
+) -> PolicyDecision:
     """Evaluate (server, tool) against a single profile: deny -> require_approval -> allow -> built-in DENY."""
-    if server not in profile.servers:
+    if not virtual and server not in profile.servers:
         return PolicyDecision(
             action=DecisionAction.DENY,
             reason=DecisionReason.SERVER_NOT_IN_PROFILE,
             profile_name=profile.name,
         )
+
+    explicitly_allowed = not virtual or any(
+        rule.startswith("drongo.") and match_tool_pattern(rule, server, tool)
+        for rule in profile.allow
+    )
 
     for rules, action, reason in (
         (profile.deny, DecisionAction.DENY, DecisionReason.EXPLICIT_DENY),
@@ -81,6 +88,8 @@ def evaluate_profile(profile: ProfilePolicy, server: str, tool: str) -> PolicyDe
         ),
         (profile.allow, DecisionAction.ALLOW, DecisionReason.EXPLICIT_ALLOW),
     ):
+        if action is not DecisionAction.DENY and not explicitly_allowed:
+            continue
         for rule in rules:
             if match_tool_pattern(rule, server, tool):
                 return PolicyDecision(action, reason, rule, profile.name)
@@ -92,24 +101,28 @@ def evaluate_profile(profile: ProfilePolicy, server: str, tool: str) -> PolicyDe
     )
 
 
-def evaluate_effective(effective: EffectivePolicy, server: str, tool: str) -> PolicyDecision:
+def evaluate_effective(
+    effective: EffectivePolicy, server: str, tool: str, *, virtual: bool = False
+) -> PolicyDecision:
     """Evaluate the effective decision without I/O: the stricter of the user and workspace
     decisions, then extra_deny and extra_require_approval (both only tighten)."""
-    if server not in effective.effective_servers:
+    if not virtual and server not in effective.effective_servers:
         return PolicyDecision(
             action=DecisionAction.DENY,
             reason=DecisionReason.SERVER_NOT_IN_EFFECTIVE_SET,
             profile_name=effective.user_profile.name,
         )
 
-    user_decision = evaluate_profile(effective.user_profile, server, tool)
+    user_decision = evaluate_profile(
+        effective.user_profile, server, tool, virtual=virtual
+    )
     if user_decision.action is DecisionAction.DENY:
         return user_decision
 
     decision = user_decision
     workspace = effective.workspace_profile
     if workspace is not None:
-        ws_decision = evaluate_profile(workspace, server, tool)
+        ws_decision = evaluate_profile(workspace, server, tool, virtual=virtual)
         if ws_decision.action is DecisionAction.DENY:
             return ws_decision
         if (
@@ -144,7 +157,9 @@ class PolicyEngine:
     """Stateless namespace wrapper for policy evaluation and tool filtering."""
 
     @staticmethod
-    def evaluate_profile(profile: ProfilePolicy, server: str, tool: str) -> PolicyDecision:
+    def evaluate_profile(
+        profile: ProfilePolicy, server: str, tool: str
+    ) -> PolicyDecision:
         return evaluate_profile(profile, server, tool)
 
     @staticmethod
@@ -158,8 +173,10 @@ class PolicyEngine:
         return [
             name
             for name in tool_names
-            if evaluate_effective(effective, server, name).action is DecisionAction.ALLOW
+            if evaluate_effective(effective, server, name).action
+            is DecisionAction.ALLOW
         ]
+
     @staticmethod
     def visible_tools(
         effective: EffectivePolicy, server: str, tool_names: list[str] | tuple[str, ...]
@@ -172,5 +189,6 @@ class PolicyEngine:
         return [
             name
             for name in tool_names
-            if evaluate_effective(effective, server, name).action is not DecisionAction.DENY
+            if evaluate_effective(effective, server, name).action
+            is not DecisionAction.DENY
         ]

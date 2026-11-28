@@ -8,10 +8,12 @@ from pathlib import Path
 from drongo.config import EXIT_OK, load_config, resolve_effective_policy
 from drongo.integrity import (
     LOCK_FILENAME,
+    canonicalize,
     estimate_tool_def_tokens,
     load_lock,
 )
 from drongo.policy import PolicyEngine
+from drongo.policy.discovery import DEFINITIONS, visible_discovery_tools
 
 METRIC_NAME = "Estimated Tool Definition Tokens"
 DISCLAIMER = (
@@ -46,6 +48,7 @@ def run_tokens(
 
     total_full = 0
     total_pruned = 0
+    total_progressive = 0
     for name in sorted(lock.servers):
         entry = lock.servers[name]
         tool_names = sorted(entry.l3_tools)
@@ -57,12 +60,32 @@ def run_tokens(
             else []
         )
         full = entry.estimated_tool_def_tokens
-        pruned = estimate_tool_def_tokens(entry.tool_def_jcs_bytes[tool] for tool in allowed)
+        pruned = estimate_tool_def_tokens(
+            entry.tool_def_jcs_bytes[tool] for tool in allowed
+        )
         total_full += full
         total_pruned += pruned
+        meta = (
+            visible_discovery_tools(resolved.effective_policy, name)
+            if name in config.servers
+            else []
+        )
+        collision = DEFINITIONS.keys() & entry.l3_tools.keys()
+        progressive = (
+            0
+            if collision
+            else estimate_tool_def_tokens(len(canonicalize(tool)) for tool in meta)
+        )
+        total_progressive += progressive
         print(
             f"  {name}: full {full} ({len(tool_names)} tools) | after profile pruning "
-            f"{pruned} ({len(allowed)} tools) | saved {_saved_pct(full, pruned):.1f}%"
+            f"{pruned} ({len(allowed)} tools) | saved {_saved_pct(full, pruned):.1f}% | "
+            f"eager {pruned} | progressive {progressive}"
+            + (
+                " (reserved tool name collision)"
+                if collision
+                else f" ({len(meta)} proxy tools)"
+            )
         )
 
     for name in sorted(set(config.servers) - set(lock.servers)):
@@ -70,7 +93,11 @@ def run_tokens(
 
     print(
         f"  Total: full {total_full} | after profile pruning {total_pruned} | "
-        f"saved {_saved_pct(total_full, total_pruned):.1f}%"
+        f"saved {_saved_pct(total_full, total_pruned):.1f}% | "
+        f"eager {total_pruned} | progressive {total_progressive}"
+    )
+    print(
+        "Progressive exposes only authorized proxy tool definitions. Full upstream verification still runs."
     )
     print(f"Disclaimer: {DISCLAIMER}")
     return EXIT_OK

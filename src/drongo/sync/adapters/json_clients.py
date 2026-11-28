@@ -22,7 +22,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
-from drongo.sync.adapters.base import PROXY_COMMAND, UPSTREAM_FIELDS, ClientAdapter, proxy_args
+from drongo.sync.adapters.base import (
+    PROXY_COMMAND,
+    UPSTREAM_FIELDS,
+    ClientAdapter,
+    proxy_args,
+)
 from drongo.sync.errors import SyncValidationError
 from drongo.sync.jsonc import OBJECT, JsoncError, Node, parse, to_plain
 from drongo.sync.jsonpatch import ObjectEditor
@@ -147,7 +152,10 @@ class JsonClientAdapter(ClientAdapter):
             return
         member = section.get(server)
         if not replace and member is not None and member.value.kind == OBJECT:
-            for key in sorted(UPSTREAM_FIELDS & set(to_plain(member.value))):
+            managed_keys = UPSTREAM_FIELDS
+            if "url" in declared:
+                managed_keys = managed_keys | {"command", "args", "env_vars"}
+            for key in sorted((managed_keys & set(to_plain(member.value))) - declared.keys()):
                 document.editor.remove(member.value, key)
         # In place: the keys Drongo owns are rewritten, the user's keys and comments stay
         # -- unless the whole entry is being replaced.
@@ -160,7 +168,11 @@ class JsonClientAdapter(ClientAdapter):
         # Removing the last entry leaves `"mcpServers": {}`: the key itself stays.
         return document.editor.remove(section, server)
 
-    def declared_entry(self, server: str, env_vars: Sequence[str] = ()) -> dict[str, Any]:
+    def declared_entry(
+        self, server: str, env_vars: Sequence[str] = (), *, url: str | None = None
+    ) -> dict[str, Any]:
+        if url is not None:
+            return {"type": "http", "url": url}
         return {
             "type": _ENTRY_TYPE,
             "command": PROXY_COMMAND,

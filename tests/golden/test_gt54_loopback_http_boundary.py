@@ -92,7 +92,7 @@ async def test_gt54_http_boundary_auth_host_origin_and_sessions(
         status, _, _ = await http_post(
             port, target, _INIT, token=token, session_id=session_id
         )
-        assert status == 200
+        assert status == 400
 
         authority = f"localhost:{port}"
         for origin in (

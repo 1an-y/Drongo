@@ -101,6 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
         "plan",
         help="Show what `drongo lock` and `drongo sync` would change (writes nothing).",
     )
+    plan_parser.add_argument("--endpoint", help="Use a loopback drongod HTTP origin.")
     plan_parser.add_argument(
         "--json",
         dest="as_json",
@@ -284,6 +285,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     # Scope is checked by SyncOptions, so that a wrong combination is a validation error (3)
     # with a plain message, like every other one, and not an argparse usage error.
+    sync_parser.add_argument("--endpoint", help="Use a loopback drongod HTTP origin.")
     sync_parser.add_argument(
         "--client",
         default=None,
@@ -443,6 +445,7 @@ def run_cli(
                 env=env,
                 cwd=cwd,
                 as_json=bool(args.as_json),
+                endpoint=args.endpoint,
                 verbose=bool(args.verbose),
                 trust_new=bool(args.trust_new),
             )
@@ -465,6 +468,7 @@ def run_cli(
                     abandon=bool(args.abandon),
                     rollback=bool(args.rollback),
                     tx_id=args.tx,
+                    endpoint=args.endpoint,
                 ),
             )
 

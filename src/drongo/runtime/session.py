@@ -29,7 +29,13 @@ from drongo.integrity import (
     jcs_sha256,
     snapshot_tools,
 )
-from drongo.policy import DecisionAction, EffectivePolicy, evaluate_effective
+from drongo.policy import (
+    DecisionAction,
+    EffectivePolicy,
+    PolicyDecision,
+    evaluate_effective,
+)
+from drongo.policy.discovery import DEFINITIONS, DESCRIBE, visible_discovery_tools
 from drongo.protocol import (
     JSONRPC_INTERNAL_ERROR,
     JSONRPC_INVALID_PARAMS,
@@ -178,6 +184,7 @@ class RuntimeSession:
         effective_policy: EffectivePolicy,
         launch_mode: LaunchMode,
         lock_entry: LockEntry | None,
+        discovery_mode: str = "eager",
         on_list_changed: str,
         probe_timeout_ms: int,
         audit: AuditSink,
@@ -192,6 +199,7 @@ class RuntimeSession:
             )
         self.server_name = server_name
         self.launch_mode = launch_mode
+        self._progressive = discovery_mode == "progressive"
         self._effective_policy = effective_policy
         self._lock_entry = lock_entry
         self._list_changed_mode = on_list_changed
@@ -452,8 +460,9 @@ class RuntimeSession:
         )
         return make_error_response(request_id, error_code, _PUBLIC_MESSAGES[error_code])
 
-    def _policy_denied(self, message: JsonRpcMessage, tool_name: str) -> dict[str, Any]:
-        decision = evaluate_effective(self._effective_policy, self.server_name, tool_name)
+    def _policy_denied(
+        self, message: JsonRpcMessage, tool_name: str, decision: PolicyDecision
+    ) -> dict[str, Any]:
         return self._denied(
             message.id,
             message.method,
@@ -464,7 +473,9 @@ class RuntimeSession:
             matched_rule=decision.matched_rule,
         )
 
-    def _classify_tools_call(self, message: JsonRpcMessage) -> dict[str, Any] | None:
+    def _classify_tools_call(
+        self, message: JsonRpcMessage
+    ) -> dict[str, Any] | Awaitable[None] | None:
         tool_name = self._tool_name(message)
 
         if self.launch_mode is LaunchMode.LOCK_MISSING_STUB:
@@ -496,10 +507,19 @@ class RuntimeSession:
                 message.id, JSONRPC_INTERNAL_ERROR, "runtime session is closed"
             )
 
+        if self._progressive and tool_name in DEFINITIONS:
+            decision = evaluate_effective(self._effective_policy, "drongo", tool_name, virtual=True)
+            if decision.action is DecisionAction.DENY:
+                return self._policy_denied(message, tool_name, decision)
+            if decision.action is DecisionAction.REQUIRE_APPROVAL:
+                ledger = self._store if isinstance(self._store, ApprovalLedger) else None
+                return self._approval_flow(message, tool_name, ledger)
+            return self.redact_outbound(self._discovery_response(message, tool_name))
+
         # Policy first: a hidden tool is indistinguishable from a non-existent one.
         decision = evaluate_effective(self._effective_policy, self.server_name, tool_name)
         if decision.action is DecisionAction.DENY:
-            return self._policy_denied(message, tool_name)
+            return self._policy_denied(message, tool_name, decision)
         # Then membership in the locked L3 manifest.
         if self._lock_entry is None or tool_name not in self._lock_entry.l3_tools:
             return self._denied(
@@ -535,6 +555,55 @@ class RuntimeSession:
             "TOOL_CALL_ALLOWED", outcome=OUTCOME_ALLOWED, method=message.method, tool=tool_name
         )
         return None  # forward through the bridge (ID translation)
+
+    def _discovery_response(self, message: JsonRpcMessage, name: str) -> dict[str, Any]:
+        args = self._tool_arguments(message)
+        if args is None:
+            return self._invalid_arguments(message)
+        visible = {
+            tool["name"]: tool for tool in self._verified_tools
+            if evaluate_effective(self._effective_policy, self.server_name, tool["name"]).action
+            is not DecisionAction.DENY
+        }
+        if name == DESCRIBE:
+            wanted = args.get("name")
+            if set(args) != {"name"} or not isinstance(wanted, str) or not wanted:
+                return make_error_response(message.id, JSONRPC_INVALID_PARAMS, "Expected a tool name")
+            if wanted not in visible:
+                return self._denied(
+                    message.id, message.method, "UNKNOWN_TOOL", DrongoErrorCode.UNKNOWN_TOOL,
+                    "tool is absent from the visible manifest",
+                )
+            result = visible[wanted]
+        else:
+            query, limit = args.get("query"), args.get("limit", 10)
+            if (set(args) - {"query", "limit"} or not isinstance(query, str)
+                    or type(limit) is not int or not 1 <= limit <= 100):
+                return make_error_response(message.id, JSONRPC_INVALID_PARAMS, "Expected query and optional limit (1–100)")
+            needle = query.casefold()
+            matches = []
+            for tool_name in sorted(visible):
+                description = visible[tool_name].get("description", "")
+                if not isinstance(description, str):
+                    description = ""
+                if needle in tool_name.casefold() or needle in description.casefold():
+                    matches.append({"name": tool_name, "description": description})
+                    if len(matches) == limit:
+                        break
+            result = {"tools": matches}
+        return {
+            "jsonrpc": "2.0",
+            "id": message.id,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
+                "structuredContent": result,
+            },
+        }
+
+    def _approval_tool_hash(self, name: str) -> str | None:
+        if self._progressive and name in DEFINITIONS:
+            return jcs_sha256(DEFINITIONS[name])
+        return self._lock_entry.l3_tools.get(name) if self._lock_entry else None
 
     @staticmethod
     def _tool_arguments(message: JsonRpcMessage) -> Mapping[str, Any] | None:
@@ -594,6 +663,7 @@ class RuntimeSession:
             await self._answer_locally(message, self._invalid_arguments(message, "cannot be canonicalized"))
             return
 
+        local = self._progressive and tool_name in DEFINITIONS
         # First UNKNOWN gate: never bother a human with a call that is blocked anyway
         # (SPEC-v0.2 §5.1 step 4; the second gate is the dispatch transaction itself).
         blockers = ledger.unknown_blockers(self.server_name, tool_name, args_jcs_sha256)
@@ -611,7 +681,7 @@ class RuntimeSession:
         )
         deadline = time.monotonic() + self._approval_timeout_ms / 1000.0
         generation = self._generation
-        l3_tool_hash = self._lock_entry.l3_tools[tool_name] if self._lock_entry else None
+        l3_tool_hash = self._approval_tool_hash(tool_name)
 
         ledger.record_approval(
             approval_id,
@@ -663,7 +733,7 @@ class RuntimeSession:
         if (
             self._state.state is not RuntimeState.READY
             or self._generation != generation
-            or (self._lock_entry is None or self._lock_entry.l3_tools.get(tool_name) != l3_tool_hash)
+            or self._approval_tool_hash(tool_name) != l3_tool_hash
         ):
             ledger.decide_approval(
                 approval_id,
@@ -718,6 +788,10 @@ class RuntimeSession:
         self._audit(
             "TOOL_CALL_ALLOWED", outcome=OUTCOME_ALLOWED, method=message.method, tool=tool_name
         )
+        if local:
+            payload = self.on_client_response(message.id, self._discovery_response(message, tool_name))
+            await self._answer_locally(message, payload)
+            return
         if self._forward_client is None:
             self._inflight.pop(message.id, None)
             await self._fail_preparation(ledger, exec_id, tool_name, approval_id, "no_forwarder")
@@ -809,13 +883,16 @@ class RuntimeSession:
                     "APPROVAL_LEDGER_ERROR", outcome=OUTCOME_DENIED, exec_id=exec_id,
                     tool=tool_name, details={"cause": repr(exc)},
                 )
+        return self.redact_outbound(payload)
+
+    def redact_outbound(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         if not self._secrets:
-            return payload
+            return dict(payload)
         try:
             redacted = dict(payload)
             total = 0
             redactions: dict[str, int] = {}
-            for field in ("result", "error"):
+            for field in ("result", "error", "params"):
                 if field in payload:
                     new_value, hits = redact_secret_values(payload[field], self._secrets)
                     if hits:
@@ -840,7 +917,7 @@ class RuntimeSession:
                 "EGRESS_REDACTION_FAILED", outcome=OUTCOME_DENIED, details={"cause": repr(exc)}
             )
             return make_error_response(
-                client_id, JSONRPC_INTERNAL_ERROR, "Response redaction failed"
+                payload.get("id"), JSONRPC_INTERNAL_ERROR, "Response redaction failed"
             )
 
     def _cancel_approvals(self, reason: str) -> None:
@@ -890,6 +967,9 @@ class RuntimeSession:
         Tools granted only through require_approval are visible as well -- their calls go
         through the one-shot approval (SPEC-v0.2 §3.4)."""
         effective = self._effective_policy
+        if self._progressive:
+            tools = visible_discovery_tools(effective, self.server_name)
+            return {"jsonrpc": "2.0", "id": request_id, "result": {"tools": tools}}
         tools = [
             tool
             for tool in self._verified_tools
@@ -1015,6 +1095,8 @@ class RuntimeSession:
                 drifts = diff_capabilities(self._lock_entry, self._snapshot(tools))
                 if drifts:
                     raise VerificationDrift(drifts)
+                if self._progressive and any(tool["name"] in DEFINITIONS for tool in tools):
+                    raise VerificationError("upstream tool name collides with progressive discovery")
                 self._verified_tools = tools
                 self._record_verification(verification, "ok", {"pages": pages, "tools": len(tools)})
                 self._audit(

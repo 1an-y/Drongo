@@ -28,9 +28,10 @@
 
 ### 1.3 `drongo wrap` 双形态兼容
 
-`drongo wrap` **MUST** 同时兼容两种数据面形态，由互斥标志选择：
+`drongo wrap` **MUST** 同时兼容两种数据面形态，由互斥标志选择，省略标志时自动探测：
 
-* `--standalone`（默认）：与 `v0.1` / `v0.2` 完全一致——wrap 进程直接启动并独占上游，进程退出即回收；
+* 默认：尝试附着 `${DRONGO_STATE_DIR}/drongod.sock`。仅当 socket 不存在或连接被拒绝时回退为独立直连。对端身份校验失败、连接超时或守护进程拒绝附着时返回 Exit Code `3`。
+* `--standalone`：与 `v0.1` / `v0.2` 完全一致——wrap 进程直接启动并独占上游，进程退出即回收；
 * `--require-daemon`：wrap 作为瘦代理，上游实例由 `drongod` 按 §4 的池化策略供给；守护进程不存在、不可达或对端身份校验失败时 **MUST** Fail-Closed 拒启（Exit Code `3`），**MUST NOT** 静默落回 `--standalone`。
 
 `M12` 阶段 `drongod` 尚未实现：传入 `--require-daemon` **MUST** 得到明确的 Fail-Closed 错误（Exit Code `3`），与 §2.6 的远程过渡期兜底同一原则。
@@ -200,6 +201,8 @@ Profile 级字段 `discovery_mode`（§7.3）：`eager`（默认）\| `progressi
 | `drongo wrap <server> [--profile <name>] [--standalone] [--require-daemon]` | 双形态数据面（§1.3）；两标志互斥 | 既有契约；`--require-daemon` 且守护进程不可用 → `3`（永不静默落回） | `M14`/`M15` |
 | `drongo sync [--endpoint http://127.0.0.1:<port>]` | 把客户端条目指向 `drongod` 下游端点而非 `drongo wrap` 子进程；写入的条目 **MUST** 不含上游真实 URL 与任何明文密钥 | 沿用 `sync` 既有退出码 | `M15` |
 
+`sync --endpoint` 与 `plan --endpoint` 接收带显式端口的环回 HTTP origin。生成的托管 URL 为 `<origin>/mcp/<server>`，Server 名称作为单个 URI 路径段编码。Bearer 凭据通过客户端另行配置。
+
 `M12` 过渡期：`--require-daemon` 传入即 Exit Code `3`（明确“M14 落地”），`--endpoint` 传入即 Exit Code `3`（明确“M15 落地”）。
 
 ---
@@ -250,7 +253,7 @@ Profile 级字段 `discovery_mode`（§7.3）：`eager`（默认）\| `progressi
 
 * **`LOCK_SCHEMA_VERSION` 保持 `"0.1"`**。锁条目结构不变；远程增量全部落在各 Server 的 `l2` 映射内：
   * `l2.tls_spki_sha256`（可选，`sha256:<64hex>`）、`l2.ca_bundle_sha256`（可选，`sha256:<64hex>`）、`l2.server_info`（可选，字符串键值映射）。
-  * 既有 `stdio` 锁条目（不含以上键）**MUST** 100% 兼容：解析、`diff_launch`、`diff_capabilities`、`verify` 与 `tokens` 行为逐字节不变。
+  * 既有 `stdio` 锁条目（不含以上键）**MUST** 100% 兼容：解析、`diff_launch`、`diff_capabilities` 与 `verify` 行为逐字节不变；`tokens` 保留 eager 估算公式，并按 §5.2 输出 progressive 估算。
 * 离线校验闭环（`verify --offline`）：L1 按远程 payload 重算比对；L2 比对含 TLS 证据——`tls_spki_sha256` 配置值与锁值失配、`ca_bundle` 内容哈希与锁值失配，均为 L2 漂移（Exit Code `2`）。
 * `server_info` 由 `M13` 在线锁定时写入，是**上游自报证据、不可由配置推导**：离线 diff **MUST** 在两侧同时忽略该键（`stdio` 条目无此键，行为不变）；`M12` 的锁文件解析必须接受并校验该字段（字符串映射）。
 
@@ -305,7 +308,7 @@ Profile 级字段 `discovery_mode`（§7.3）：`eager`（默认）\| `progressi
 | 编号 | 验收项 | 前置条件与步骤 | 核心断言 |
 | --- | --- | --- | --- |
 | **GT-57** | 渐进式发现不降级 | `discovery_mode: progressive` 且策略放行 `drongo.*`；对 `drongo_search_tools` 搜索已放行与被 `DENY` 的工具；`drongo_describe_tool` 取已验证定义；会话期间触发 `list_changed` | 建立会话时仍全量 L3/L4 校验（审计含 `VERIFY_OK`）；`DENY` 工具不可搜索；describe 返回定义原文且哈希与锁一致；漂移时搜索与 describe 同步进入漂移态；未放行 `drongo.*` 时代理工具本身不可用 |
-| **GT-58** | `wrap` 双形态 | 同一 Server 分别以默认（standalone）、`--standalone`、`--require-daemon`（守护进程运行中 / 未运行）启动 | 默认与 `--standalone` 行为与 `v0.2` 逐字节一致；`--require-daemon` 运行中经池供给上游且会话治理不变；未运行时 Exit `3` 拒启，**永不**落回 standalone |
+| **GT-58** | `wrap` 双形态 | 同一 Server 分别以默认、`--standalone`、`--require-daemon`（守护进程运行中 / 未运行）启动 | 未运行时默认与 `--standalone` 行为与 `v0.2` 逐字节一致；运行时默认附着；`--require-daemon` 运行中经池供给上游且会话治理不变；未运行时 Exit `3` 拒启，**永不**落回 standalone |
 | **GT-59** | `sync` HTTP 端点模式 | `drongo sync --client claude_code --endpoint http://127.0.0.1:<port>` 后检查客户端配置文件；`drongo plan --endpoint` 预览 | 托管条目指向 daemon 端点（无 `drongo wrap` 子进程命令），**不含**上游 URL、headers 或任何密钥；既有所有权矩阵 / CAS / Journal 行为不变 |
 | **GT-60** | `v0.2` 全量升级兼容 | 使用不含任何 `v0.3` 字段的 `drongo.yaml`、`.drongo.yaml`、`drongo.lock` 与既有 `state.db`，在 `v0.3` 程序下运行全命令面（未启动 daemon） | 行为与 `v0.2` 逐项一致（含审批、台账、出口脱敏）；`l1_launch_hash` 不变；`state.db` 零迁移冲突；daemon 缺省关闭时无任何新监听 |
 

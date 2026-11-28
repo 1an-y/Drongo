@@ -24,9 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
-import json
 import os
-import re
 import secrets as _secrets
 import signal
 import socket
@@ -36,10 +34,9 @@ from functools import partial
 from pathlib import Path
 from typing import Any, TextIO
 
-from drongo import __version__
 from drongo.cli.probe import build_remote_endpoint
 from drongo.cli.servers import compute_server_status
-from drongo.cli.wrap import offline_drift_details
+from drongo.cli.wrap import offline_drift_details, run_wrap
 from drongo.config import (
     EXIT_CONFIG_ERROR,
     EXIT_CONFLICT,
@@ -66,12 +63,11 @@ from drongo.protocol import (
     InvalidJsonRpcError,
     MessageKind,
     RequestRegistry,
-    is_supported_protocol_version,
     make_error_response,
     method_not_allowed_error,
-    parse_jsonrpc_bytes,
     serialize_jsonrpc,
 )
+from drongo.runtime import RuntimeSession
 from drongo.runtime.pool import (
     InstancePool,
     PoolDriftLockedError,
@@ -98,16 +94,9 @@ from drongo.transport.daemon_link import (
     peer_uid,
     split_frame,
 )
+from drongo.transport.downstream_http import DownstreamHttp, HttpSession
 
 _REAP_INTERVAL_S = 0.5
-_REASONS = {
-    200: "OK",
-    204: "No Content",
-    400: "Bad Request",
-    401: "Unauthorized",
-    403: "Forbidden",
-    404: "Not Found",
-}
 
 
 # ---------------------------------------------------------------------------
@@ -323,7 +312,7 @@ class DaemonServer:
         self.config: DrongoConfig | None = None
         self._audit: AuditSink | None = None
         self.pumps: dict[str, _InstancePump] = {}
-        self.http_sessions: dict[str, str] = {}
+        self._http: DownstreamHttp | None = None
         self._connections: set[asyncio.StreamWriter] = set()
         self._handlers: set[asyncio.Task] = set()
         self._owned_paths: list[Path] = []
@@ -331,7 +320,6 @@ class DaemonServer:
         self._stop = asyncio.Event()
         self._uds_server: asyncio.base_events.Server | None = None
         self._http_server: asyncio.base_events.Server | None = None
-        self._token: str | None = None
         self._background: list[asyncio.Task[None]] = []
         self.stopped_cleanly = False
 
@@ -395,8 +383,13 @@ class DaemonServer:
                 )
             http = daemon_config.http
             if http.enabled:
-                self._token = generate_token()
-                self._write_lifecycle_file(TOKEN_FILENAME, self._token + "\n")
+                token = generate_token()
+                self._write_lifecycle_file(TOKEN_FILENAME, token + "\n")
+                self._http = DownstreamHttp(
+                    token,
+                    self._run_http_session,
+                    lambda name: name in self.config.servers,
+                )
                 self._http_server = await asyncio.start_server(
                     self._accept_http, "127.0.0.1", http.bind_port
                 )
@@ -431,6 +424,8 @@ class DaemonServer:
         while True:
             await asyncio.sleep(_REAP_INTERVAL_S)
             self.pool.reap_idle(idle_ttl_ms)
+            if self._http is not None:
+                await self._http.reap(idle_ttl_ms)
 
     async def _shutdown(self) -> None:
         for server in (self._uds_server, self._http_server):
@@ -441,6 +436,8 @@ class DaemonServer:
         for task in self._handlers:
             task.cancel()
         await asyncio.gather(*self._handlers, return_exceptions=True)
+        if self._http is not None:
+            await self._http.close()
         code = EXIT_OK
         try:
             await self.pool.close()
@@ -469,7 +466,7 @@ class DaemonServer:
         self._accept(self._handle_uds_connection, reader, writer)
 
     def _accept_http(self, reader, writer) -> None:
-        self._accept(self._handle_http_connection, reader, writer)
+        self._accept(self._http.handle, reader, writer)
 
     def _accept(self, handler, reader, writer) -> None:
         if self._stop.is_set():
@@ -737,135 +734,22 @@ class DaemonServer:
         if pump is not None:
             pump.broadcast_control({"op": "pool_drift"})
 
-    # -- loopback HTTP downstream (boundary surface; protocol completion lands M15) -----
+    async def _run_http_session(self, name: str, frames: HttpSession) -> int:
+        def configure_egress(runtime: RuntimeSession) -> None:
+            frames.redact = runtime.redact_outbound
 
-    async def _handle_http_connection(self, reader, writer) -> None:
-        async with asyncio.timeout(10):
-            try:
-                head = await reader.readuntil(b"\r\n\r\n")
-                method, target, headers = _parse_http_head(head)
-                status = self._http_boundary_status(headers)
-                if status is None:
-                    length = headers.get("content-length", "0")
-                    if (
-                        not re.fullmatch(r"[0-9]{1,8}", length)
-                        or int(length) > MAX_FRAME_BYTES
-                        or "transfer-encoding" in headers
-                    ):
-                        raise ValueError("invalid HTTP body framing")
-                    body = await reader.readexactly(int(length))
-                    status, extra, body = self._handle_http_request(
-                        method, target, headers, body
-                    )
-                else:
-                    extra, body = {}, b""
-            except (
-                ValueError,
-                asyncio.IncompleteReadError,
-                asyncio.LimitOverrunError,
-                InvalidJsonRpcError,
-            ):
-                status, extra, body = 400, {}, b""
-            writer.write(_http_head(status, extra, len(body)) + body)
-            await writer.drain()
-
-    def _http_boundary_status(self, headers: dict[str, str]) -> int | None:
-        expected = f"Bearer {self._token}".encode("ascii")
-        if self._token is None or not _secrets.compare_digest(
-            headers.get("authorization", "").encode("latin-1"), expected
-        ):
-            return 401
-        match = re.fullmatch(
-            r"(localhost|127\.0\.0\.1)(?::([0-9]{1,5}))?",
-            headers.get("host", "").lower(),
+        return await run_wrap(
+            drongo_home=self.drongo_home,
+            state_dir=self.state_dir,
+            env=self.env,
+            cwd=self.cwd,
+            server_name=name,
+            client_reader=frames,
+            client_writer=frames,
+            session_observer=configure_egress,
+            daemon_mode="require",
+            handle_signals=False,
         )
-        if match is None:
-            return 403
-        host, raw_port = match.groups()
-        if raw_port is not None and not (1 <= int(raw_port) <= 65535):
-            return 403
-        authority = (
-            host
-            if raw_port is None or int(raw_port) == 80
-            else f"{host}:{int(raw_port)}"
-        )
-        origin = headers.get("origin")
-        if (
-            origin is not None
-            and origin != "null"
-            and origin.lower() != f"http://{authority}"
-        ):
-            return 403
-        return None
-
-    def _handle_http_request(self, method, target, headers, body):
-        prefix = "/mcp/"
-        server = target.removeprefix(prefix)
-        if not target.startswith(prefix) or server not in self.config.servers:
-            return 404, {}, b""
-        session_id = headers.get("mcp-session-id")
-        if session_id is not None and self.http_sessions.get(session_id) != server:
-            return 404, {}, b""
-        if method == "DELETE" and session_id is not None:
-            del self.http_sessions[session_id]
-            return 204, {}, b""
-        if method != "POST":
-            return 404, {}, b""
-        message = parse_jsonrpc_bytes(body)
-        if session_id is None and message.method != "initialize":
-            return 404, {}, b""
-        if message.method != "initialize" or message.kind is not MessageKind.REQUEST:
-            return 404, {}, b""
-        if not isinstance(message.params, dict):
-            return 400, {}, b""
-        version = message.params.get("protocolVersion")
-        if not is_supported_protocol_version(version):
-            return 400, {}, b""
-        session_id = session_id or _secrets.token_hex(16)
-        self.http_sessions[session_id] = server
-        response = {
-            "jsonrpc": "2.0",
-            "id": message.id,
-            "result": {
-                "protocolVersion": version,
-                "capabilities": {},
-                "serverInfo": {"name": "drongod", "version": __version__},
-            },
-        }
-        return (
-            200,
-            {"Content-Type": "application/json", "Mcp-Session-Id": session_id},
-            json.dumps(response).encode(),
-        )
-
-
-def _parse_http_head(head: bytes) -> tuple[str, str, dict[str, str]]:
-    first, *lines = head[:-4].decode("latin-1").split("\r\n")
-    method, target, version = first.split(" ")
-    if version != "HTTP/1.1":
-        raise ValueError("invalid HTTP version")
-    headers: dict[str, str] = {}
-    for line in lines:
-        name, sep, value = line.partition(":")
-        name = name.lower()
-        if (
-            not sep
-            or not re.fullmatch(r"[a-z0-9!#$%&'*+.^_`|~-]+", name)
-            or name in headers
-        ):
-            raise ValueError("invalid or duplicate HTTP header")
-        headers[name] = value.strip(" \t")
-    return method, target, headers
-
-
-def _http_head(status: int, headers: dict[str, str], length: int) -> bytes:
-    lines = [f"HTTP/1.1 {status} {_REASONS.get(status, '?')}"]
-    merged = dict(headers)
-    merged.setdefault("Content-Length", str(length))
-    merged.setdefault("Connection", "close")
-    for name, value in merged.items():
-        lines.append(f"{name}: {value}")
-    return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
 
 
 # ---------------------------------------------------------------------------

@@ -45,8 +45,10 @@ class SyncOptions:
         abandon: bool,
         rollback: bool,
         tx_id: str | None,
+        endpoint: str | None = None,
     ) -> None:
         self.client = client
+        self.endpoint = endpoint
         self.force = force
         self.abandon = abandon
         self.tx_id = tx_id
@@ -68,6 +70,7 @@ class SyncOptions:
                 "--create-missing": create_missing,
                 "--adopt": adopt,
                 "--detach": detach,
+                "--endpoint": endpoint is not None,
             }
             wrong = [flag for flag, given in sync_only.items() if given]
             if wrong:
@@ -249,7 +252,7 @@ def run_sync(
     config = load_config(drongo_home / "drongo.yaml", cwd=cwd, env=env)
     # Only a dry run leaves no audit trace; a recovery and a rollback are audited like a sync.
     audit = _LazyAudit(config.defaults.audit_log) if not options.dry_run else None
-    engine = SyncEngine(config=config, state_dir=state_dir, env=env, cwd=cwd, audit=audit)
+    engine = SyncEngine(config=config, state_dir=state_dir, env=env, cwd=cwd, audit=audit, endpoint=options.endpoint)
     try:
         if options.mode == MODE_RECOVER:
             _print_recovered(engine.recover(force=options.force, abandon=options.abandon), "recover")

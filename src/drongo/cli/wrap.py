@@ -17,7 +17,7 @@ import os
 import signal
 import sys
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -252,6 +252,7 @@ async def _run_live(
     client_reader: StdioFrameReader,
     client_writer: StdioFrameWriter,
     bridge_observer: Callable[[StdioProtocolBridge], None] | None = None,
+    handle_signals: bool = True,
     daemon_endpoints: tuple[DaemonFrameReader, DaemonFrameWriter, dict[str, str]] | None = None,
 ) -> int:
     """Start the (already trusted and verified) upstream and run the guarded bridge.
@@ -338,8 +339,11 @@ async def _run_live(
             reclaim_upstream=reclaim_upstream,
             forward_client=bridge.forward_client_message,
         )
-        with _graceful_termination() as stopped:
-            signal_task = asyncio.create_task(_close_on_signal(stopped, bridge))
+        signals = _graceful_termination() if handle_signals else nullcontext(None)
+        with signals as stopped:
+            signal_task = (
+                asyncio.create_task(_close_on_signal(stopped, bridge)) if stopped is not None else None
+            )
             try:
                 await bridge.wait_closed()
                 return EXIT_OK
@@ -348,9 +352,9 @@ async def _run_live(
                 write_diagnostic(f"client connection closed: {exc}", stderr=sys.stderr)
                 return EXIT_OK
             finally:
-                if not signal_task.done():
+                if signal_task is not None:
                     signal_task.cancel()
-                await asyncio.gather(signal_task, return_exceptions=True)
+                    await asyncio.gather(signal_task, return_exceptions=True)
     finally:
         await session.close()
         await bridge.close()
@@ -392,6 +396,7 @@ async def run_wrap(
     session_observer: Callable[[RuntimeSession], None] | None = None,
     bridge_observer: Callable[[StdioProtocolBridge], None] | None = None,
     daemon_mode: str = "auto",
+    handle_signals: bool = True,
 ) -> int:
     """Serve one MCP client session for `server_name` until it closes its side.
 
@@ -431,6 +436,7 @@ async def run_wrap(
     session = RuntimeSession(
         server_name=server_name,
         effective_policy=resolved.effective_policy,
+        discovery_mode=config.profiles[resolved.user_profile_name].discovery_mode,
         launch_mode=mode,
         lock_entry=lock_entry,
         on_list_changed=config.defaults.on_list_changed,
@@ -483,6 +489,7 @@ async def run_wrap(
                 client_writer=client_writer,
                 bridge_observer=bridge_observer,
                 daemon_endpoints=daemon_endpoints,
+                handle_signals=handle_signals,
             )
         if daemon_mode == "require":
             try:

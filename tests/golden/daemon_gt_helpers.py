@@ -92,11 +92,15 @@ async def http_post(
     host: str = "127.0.0.1",
     origin: str | None = None,
     session_id: str | None = None,
+    method: str = "POST",
+    accept: str = "application/json, text/event-stream",
+    version: str | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     """One raw loopback HTTP request against the daemon's optional endpoint."""
     headers = {
         "Host": host,
         "Content-Type": "application/json",
+        "Accept": accept,
         "Content-Length": str(len(json.dumps(body).encode())),
         "Connection": "close",
     }
@@ -106,8 +110,10 @@ async def http_post(
         headers["Origin"] = origin
     if session_id is not None:
         headers["Mcp-Session-Id"] = session_id
+    if version is not None:
+        headers["MCP-Protocol-Version"] = version
     head = (
-        f"POST {target} HTTP/1.1\r\n"
+        f"{method} {target} HTTP/1.1\r\n"
         + "".join(f"{k}: {v}\r\n" for k, v in headers.items())
         + "\r\n"
     )

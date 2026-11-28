@@ -121,7 +121,7 @@
 | **GT-55** | 池隔离与会话治理隔离 | `INV-26` / `T-18` | 三种非 shared 隔离各两会话；`shared` 池注入 `list_changed` 漂移 | 按维度聚合实例数；审批与台账按会话隔离；漂移扇出全部关联会话并作废在途审批 |
 | **GT-56** | `idle_ttl_ms` 回收 | `INV-26` / `T-18` | TTL=1500ms 下空闲超时、TTL 内重接入、在途调用保活 | 空闲实例回收；TTL 内复用；绑定会话或在途调用的实例不回收 |
 | **GT-57** | 渐进式发现不降级 | `INV-27`, `INV-11` / `T-19` | `progressive` + 放行 `drongo.*`：搜索 DENY 与已放行工具、describe 已验证定义、期间触发 `list_changed` | 建会话仍全量 L3/L4 校验；DENY 不可搜索；describe 返回定义原文且哈希一致；漂移同步进入漂移态；未放行 `drongo.*` 时代理工具不可用 |
-| **GT-58** | `wrap` 双形态 | `INV-25` / `T-17` | 默认 / `--standalone` / `--require-daemon`（运行中 / 未运行） | 默认与 standalone 同 `v0.2`；require-daemon 经池供给且治理不变；未运行 Exit `3` 永不落回 |
+| **GT-58** | `wrap` 双形态 | `INV-25` / `T-17` | 默认 / `--standalone` / `--require-daemon`（运行中 / 未运行） | 未运行时默认与 standalone 同 `v0.2`；运行时默认附着，require-daemon 经池供给且治理不变；未运行 Exit `3` 永不落回 |
 | **GT-59** | `sync` HTTP 端点模式 | `INV-14`, `INV-24` / `T-10` | `sync --endpoint` 后检查客户端配置；`plan --endpoint` 预览 | 条目指向 daemon 端点且不含上游 URL / headers / 密钥；所有权矩阵 / CAS / Journal 不变 |
 | **GT-60** | `v0.2` 全量升级兼容 | `INV-18`, `INV-04` | 不含 `v0.3` 字段的配置/锁/`state.db` 在 `v0.3` 全命令面运行（daemon 未启动） | 行为与 `v0.2` 逐项一致；`l1_launch_hash` 不变；`state.db` 零迁移冲突；无新监听 |
 

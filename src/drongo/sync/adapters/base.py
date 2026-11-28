@@ -10,6 +10,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from typing import Any, ClassVar
+from urllib.parse import urlsplit
 
 from drongo.config import ClientConfig, ServerConfig
 from drongo.sync.errors import SyncValidationError
@@ -32,6 +33,23 @@ PROXY_ENV_VARS: tuple[str, ...] = (
     "XDG_CONFIG_HOME",
     "XDG_STATE_HOME",
 )
+
+
+def loopback_origin(endpoint: str) -> str:
+    """Only a plain loopback origin can become a downstream transport URL."""
+    try:
+        url = urlsplit(endpoint)
+        if (
+            url.scheme == "http"
+            and url.hostname in {"localhost", "127.0.0.1"}
+            and url.port is not None and url.port > 0
+            and endpoint == f"http://{url.hostname}:{url.port}" + url.path
+            and url.path in {"", "/"}
+        ):
+            return f"http://{url.hostname}:{url.port}"
+    except ValueError:
+        pass
+    raise SyncValidationError("--endpoint requires a loopback HTTP origin with an explicit port")
 
 
 def proxy_args(server: str) -> list[str]:
@@ -106,14 +124,19 @@ class ClientAdapter(ABC):
         """Delete the entry; False when it was not there."""
 
     @abstractmethod
-    def declared_entry(self, server: str, env_vars: Sequence[str] = ()) -> dict[str, Any]:
+    def declared_entry(
+        self, server: str, env_vars: Sequence[str] = (), *, url: str | None = None
+    ) -> dict[str, Any]:
         """The entry Drongo would write for `server`: only the proxy launch command."""
 
 
 def make_adapter(client: ClientConfig) -> ClientAdapter:
     """Build the adapter a client's `adapter:` setting asks for."""
     from drongo.sync.adapters.codex_toml import CodexTomlAdapter
-    from drongo.sync.adapters.json_clients import ClaudeCodeAdapter, VscodeMcpJsonAdapter
+    from drongo.sync.adapters.json_clients import (
+        ClaudeCodeAdapter,
+        VscodeMcpJsonAdapter,
+    )
 
     if client.adapter == CodexTomlAdapter.name:
         return CodexTomlAdapter()

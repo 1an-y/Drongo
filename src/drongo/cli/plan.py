@@ -63,7 +63,12 @@ from drongo.integrity import (
     load_lock_if_present,
 )
 from drongo.process import ProcessTimeoutError
-from drongo.storage import redact, register_secret_values, register_secrets_in, scrub_text
+from drongo.storage import (
+    redact,
+    register_secret_values,
+    register_secrets_in,
+    scrub_text,
+)
 from drongo.sync.engine import ClientPlan, SyncEngine
 from drongo.sync.errors import SyncError
 from drongo.sync.matrix import CONFLICTS
@@ -333,10 +338,12 @@ def run_plan(
     as_json: bool,
     verbose: bool,
     trust_new: bool,
+    endpoint: str | None = None,
 ) -> int:
     """Print what `drongo lock` and `drongo sync` would change; write nothing."""
     lock = load_lock_if_present(drongo_home / LOCK_FILENAME)
     config = load_config(drongo_home / "drongo.yaml", cwd=cwd, env=env)
+    engine = SyncEngine(config=config, state_dir=state_dir, env=env, cwd=cwd, endpoint=endpoint)
     _register_config_secrets(config, env)
     host_platform = host_platform_key()
     servers = [
@@ -365,7 +372,6 @@ def run_plan(
         for item in servers:
             if item.probe_ready:
                 _probe(item, config=config, env=env, cwd=cwd)
-    engine = SyncEngine(config=config, state_dir=state_dir, env=env, cwd=cwd)
     journal_error = None
     try:
         engine.check_pending()

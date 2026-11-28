@@ -21,6 +21,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from drongo.config import (
     ClientConfig,
@@ -28,8 +29,19 @@ from drongo.config import (
     build_placeholder_context,
     expand_placeholders,
 )
-from drongo.storage import OUTCOME_DENIED, OUTCOME_INFO, AuditSink, register_secrets_in, scrub_text
-from drongo.sync.adapters.base import ClientAdapter, make_adapter, proxy_env_vars
+from drongo.storage import (
+    OUTCOME_DENIED,
+    OUTCOME_INFO,
+    AuditSink,
+    register_secrets_in,
+    scrub_text,
+)
+from drongo.sync.adapters.base import (
+    ClientAdapter,
+    loopback_origin,
+    make_adapter,
+    proxy_env_vars,
+)
 from drongo.sync.atomic import atomic_write_bytes, fsync_directory
 from drongo.sync.backup import (
     BACKUP_DIRNAME,
@@ -53,8 +65,8 @@ from drongo.sync.journal import (
     KIND_SYNC,
     PREPARING,
     RECOVERY_REQUIRED,
-    ROLLING_BACK,
     ROLLED_BACK,
+    ROLLING_BACK,
     ClientRecord,
     Journal,
     Transaction,
@@ -197,12 +209,14 @@ class SyncEngine:
         env: Mapping[str, str] | None = None,
         cwd: Path | None = None,
         audit: AuditSink | None = None,
+        endpoint: str | None = None,
     ) -> None:
         self.config = config
         self.state_dir = state_dir
         self.env = env
         self.cwd = cwd
         self.audit = audit
+        self.endpoint = loopback_origin(endpoint) if endpoint is not None else None
         self.state_path = state_dir / STATE_FILENAME
         self.journal_path = state_dir / JOURNAL_FILENAME
 
@@ -302,7 +316,8 @@ class SyncEngine:
             entry = entries.get(name)
             record = managed.get(name)
             if server is not None:
-                declared_forms[name] = adapter.declared_entry(name, proxy_env_vars(server))
+                url = f"{self.endpoint}/mcp/{quote(name, safe='')}" if self.endpoint is not None else None
+                declared_forms[name] = adapter.declared_entry(name, proxy_env_vars(server), url=url)
             decision = settle(
                 Facts(
                     in_config=server is not None,

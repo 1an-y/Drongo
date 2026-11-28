@@ -14,7 +14,12 @@ from typing import Any
 import tomlkit
 from tomlkit import items
 
-from drongo.sync.adapters.base import PROXY_COMMAND, UPSTREAM_FIELDS, ClientAdapter, proxy_args
+from drongo.sync.adapters.base import (
+    PROXY_COMMAND,
+    UPSTREAM_FIELDS,
+    ClientAdapter,
+    proxy_args,
+)
 from drongo.sync.errors import SyncValidationError
 
 #: The top-level table Codex keeps its MCP servers in.
@@ -134,10 +139,11 @@ class CodexTomlAdapter(ClientAdapter):
         if table is None:
             document[TABLE] = table = tomlkit.table()
         entry = table.get(server)
+        managed_keys = UPSTREAM_FIELDS | {"command", "args", "env_vars"}
         if isinstance(entry, items.Table):
             # A tampered entry is replaced whole: drop every key that is not ours, keeping
             # the table itself (and with it the comment above its header).
-            unwanted = entry.keys() - declared.keys() if replace else entry.keys() & UPSTREAM_FIELDS
+            unwanted = entry.keys() - declared.keys() if replace else (entry.keys() & managed_keys) - declared.keys()
             for key in [key for key in entry if key in unwanted]:
                 _keep_comments(entry, entry[key])
                 del entry[key]
@@ -146,8 +152,11 @@ class CodexTomlAdapter(ClientAdapter):
             entry = tomlkit.table()
             table[server] = entry
         elif isinstance(entry, items.InlineTable):
-            for key in entry.keys() & UPSTREAM_FIELDS:
+            for key in (entry.keys() & managed_keys) - declared.keys():
                 del entry[key]
+        if "url" in declared:
+            _write(entry, "url", tomlkit.item(declared["url"]))
+            return
         _write(entry, "command", tomlkit.item(declared["command"]))
         _write(entry, "args", string_array(declared["args"]))
         _write(entry, "env_vars", string_array(declared["env_vars"]))
@@ -162,7 +171,11 @@ class CodexTomlAdapter(ClientAdapter):
             _keep_comments(table, entry)
         return True
 
-    def declared_entry(self, server: str, env_vars: Sequence[str] = ()) -> dict[str, Any]:
+    def declared_entry(
+        self, server: str, env_vars: Sequence[str] = (), *, url: str | None = None
+    ) -> dict[str, Any]:
+        if url is not None:
+            return {"url": url}
         return {
             "command": PROXY_COMMAND,
             "args": proxy_args(server),

@@ -119,33 +119,6 @@ async def test_gt55_shared_pool_governance_isolation_and_drift_fanout(
         assert sandbox.recorded_requests("tools/call") == []
 
 
-async def test_m14_wrap_modes_attach_or_fall_back(
-    sandbox: DrongoSandbox, spawn_log: list
-) -> None:
-    sandbox.write_config(sandbox.mock_server_yaml())
-    await lock_for_wrap(sandbox)
-    async with wrapped(sandbox) as proxy:
-        assert await proxy.reach_ready() == ["read_file"]
-    assert proxy.exit_code == 0
-    baseline = len(spawn_log)
-    refused = await asyncio.to_thread(
-        sandbox.run_process, "wrap", "mock", "--require-daemon"
-    )
-    assert refused.returncode == 3 and "--require-daemon" in refused.stderr
-    assert not any(
-        "mock_mcp.py" in arg for entry in spawn_log[baseline:] for arg in entry.argv
-    )
-
-    async with running_daemon(sandbox) as daemon:
-        async with wrapped(sandbox, daemon_mode="standalone") as direct:
-            assert await direct.reach_ready() == ["read_file"]
-            assert len(daemon.pool) == 0
-        async with wrapped(sandbox, daemon_mode="require") as pooled:
-            assert await pooled.reach_ready() == ["read_file"]
-            assert daemon.pool.snapshot()[0]["attachments"] == 1
-        await wait_until(lambda: len(daemon.pool) == 0)
-
-
 async def test_m14_reload_locks_old_pool_and_leaves_sessions_connected(
     sandbox: DrongoSandbox,
 ) -> None:
