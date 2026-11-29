@@ -2,7 +2,7 @@
 
 Exit codes: 0 pass, 1 missing drongo.lock, 2 drift or a layer that could not be
 verified, 3 config error (e.g. a missing secret), 4 probe failure or timeout,
-6 untrusted probe. `--offline` never starts a subprocess.
+6 untrusted probe. `--offline` never starts a configured upstream.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 
+from drongo.cli.doctor import check_sandboxes
 from drongo.cli.probe import ProbeFailureError, probe_server
 from drongo.cli.servers import (
     compute_server_status,
@@ -65,6 +66,12 @@ def run_verify(
     lock = load_lock(lock_path)
     config = load_config(drongo_home / "drongo.yaml", cwd=cwd, env=env)
     print(f"Verifying {lock_path} ({'offline' if offline else 'online'})")
+
+    sandbox_ready = (
+        asyncio.run(check_sandboxes(config))
+        if any(server.sandbox and server.sandbox.enabled for server in config.servers.values())
+        else True
+    )
 
     host_platform = host_platform_key()
     drifted_layers = 0
@@ -156,6 +163,9 @@ def run_verify(
             if offline:
                 continue
 
+        if not sandbox_ready:
+            continue
+
         # Formal gate before the spawn; at this point L1 equals the lock entry.
         authorize_probe(
             status.server,
@@ -207,7 +217,7 @@ def run_verify(
         print_warnings(observed.static_warnings)
 
     if to_pin:
-        if drifted_layers or unverified_layers or probe_failures:
+        if drifted_layers or unverified_layers or probe_failures or not sandbox_ready:
             print(
                 "drongo: note: --trust-local-exec recorded nothing because "
                 "verification failed",
@@ -227,6 +237,8 @@ def run_verify(
     if drifted_layers:
         print(f"verify: FAILED - drift detected in {drifted_layers} layer(s)")
         return EXIT_DRIFT
+    if not sandbox_ready:
+        return EXIT_CONFIG_ERROR
     if unverified_layers:
         print(
             f"verify: FAILED - {unverified_layers} layer(s) could not be verified "

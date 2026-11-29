@@ -152,7 +152,8 @@ async def test_gt77_enabled_sandbox_never_starts_without_backend(
     l1 = compute_l1_launch_hash(server)
     lock.servers["mock"] = replace(lock.servers["mock"], l1_launch_hash=l1)
     write_lock(sandbox.lock_path, lock)
-    assert (await sandbox.run_async("verify", "--offline")).code == 0
+    offline = await sandbox.run_async("verify", "--offline")
+    assert offline.code == EXIT_CONFIG_ERROR and "backend unavailable" in offline.out
     online = await sandbox.run_async("verify")
     assert online.code == EXIT_CONFIG_ERROR and "OS sandbox" in online.out
 

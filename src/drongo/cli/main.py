@@ -25,6 +25,7 @@ from drongo.cli.daemon import (
     run_daemon_status,
     run_daemon_stop,
 )
+from drongo.cli.doctor import run_doctor
 from drongo.cli.import_cmd import run_import
 from drongo.cli.lock import run_lock
 from drongo.cli.plan import run_plan
@@ -161,6 +162,8 @@ def build_parser() -> argparse.ArgumentParser:
         dest="trust_new",
         help="Consent to probing servers whose current l1_launch_hash is not trusted yet.",
     )
+
+    subparsers.add_parser("doctor", help="Check sandbox host support and enabled services.")
 
     verify_parser = subparsers.add_parser(
         "verify",
@@ -543,6 +546,9 @@ def run_cli(
                 server_name=args.server,
                 trust_new=bool(args.trust_new),
             )
+
+        if args.command == "doctor":
+            return asyncio.run(run_doctor(drongo_home=drongo_home, env=env))
 
         if args.command == "verify":
             return run_verify(

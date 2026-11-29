@@ -155,7 +155,7 @@ async def test_seatbelt_profile_lifetime_across_launch_outcomes(
     children = []
     credential = "synthetic-m24-value"
 
-    async def simulate_backend(argv, launch_env, cwd, limit, descriptors):
+    async def simulate_backend(argv, launch_env, cwd):
         filename = Path(argv[2])
         files.append(filename)
         assert stat.S_IMODE(filename.stat().st_mode) == 0o600
@@ -174,12 +174,12 @@ async def test_seatbelt_profile_lifetime_across_launch_outcomes(
             command = (sys.executable, "-c", "import time; time.sleep(15)")
         else:
             command = argv[3:]
-        child = await spawn(command, launch_env, cwd, limit, descriptors)
+        child = await spawn(command, launch_env, cwd, manager.SUBPROCESS_STREAM_LIMIT)
         children.append(child)
         created.set()
         return child
 
-    monkeypatch.setattr(manager, "_spawn", simulate_backend)
+    monkeypatch.setattr(manager, "_spawn_seatbelt", simulate_backend)
     task = asyncio.create_task(
         spawn_server_stdio(
             _server(

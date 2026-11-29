@@ -148,8 +148,13 @@ async def drain_stderr(
     *,
     stderr: TextIO | None = None,
     prefix: str = "[drongo][upstream] ",
+    discard: bool = False,
 ) -> None:
     """Drain upstream stderr lines into proxy stderr (never stdout)."""
+    if discard:
+        while await stream.read(65536):
+            pass
+        return
     target = sys.stderr if stderr is None else stderr
     while True:
         chunk = await stream.readline()

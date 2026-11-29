@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
+import sys
 import time
 from collections.abc import Awaitable, Mapping, Sequence
 from pathlib import Path
-from typing import TypeVar
 
 from drongo.config import (
     ConfigError,
@@ -18,8 +18,6 @@ from drongo.config import (
 )
 from drongo.process.env import build_clean_env, build_server_env
 from drongo.sandbox import prepare_sandbox
-
-T = TypeVar("T")
 
 SUBPROCESS_STREAM_LIMIT = 16 * 1024 * 1024 + 1024
 DEFAULT_TERM_GRACE_SECONDS = 1.0
@@ -61,6 +59,8 @@ class ManagedProcess:
         self.proc = proc
         self.pid = proc.pid
         self.pgid = pgid
+        self._owner_fd: int | None = None
+        self._termination: asyncio.Task[int | None] | None = None
 
     @property
     def stdin(self) -> asyncio.StreamWriter | None:
@@ -83,32 +83,39 @@ class ManagedProcess:
         *,
         grace_period_s: float = DEFAULT_TERM_GRACE_SECONDS,
     ) -> int | None:
-        """Two-stage reclamation: SIGTERM -> grace_period_s -> SIGKILL on -pgid."""
-        if self.proc.returncode is None or _is_process_group_alive(self.pgid):
+        if self._termination is None:
+            self._termination = asyncio.create_task(self._terminate(grace_period_s))
+        try:
+            return await asyncio.shield(self._termination)
+        except asyncio.CancelledError:
+            await self._termination
+            raise
+
+    def _close_owner_pipe(self) -> None:
+        if self._owner_fd is not None:
+            os.close(self._owner_fd)
+            self._owner_fd = None
+
+    async def _terminate(self, grace_period_s: float) -> int | None:
+        """Two-stage reclamation of the upstream's process group."""
+        if self._owner_fd is not None:
+            # The Seatbelt owner has a separate group and reaps the sandbox wrapper.
+            self._close_owner_pipe()
+        elif self.proc.returncode is None or _is_process_group_alive(self.pgid):
             _signal_process_group(self.pgid, signal.SIGTERM)
-
             deadline = time.monotonic() + max(0.0, grace_period_s)
-            if self.proc.returncode is None:
-                remaining = deadline - time.monotonic()
-                if remaining > 0:
-                    try:
-                        await asyncio.wait_for(self.proc.wait(), timeout=remaining)
-                    except TimeoutError:
-                        pass
-
-            # Wait up to remaining grace period if direct child exited but a grandchild lingers.
-            while self.proc.returncode is not None and _is_process_group_alive(self.pgid):
-                if time.monotonic() >= deadline:
-                    break
+            while _is_process_group_alive(self.pgid) and time.monotonic() < deadline:
                 await asyncio.sleep(0.02)
+            _signal_process_group(self.pgid, signal.SIGKILL)
 
-            if self.proc.returncode is None or _is_process_group_alive(self.pgid):
-                _signal_process_group(self.pgid, signal.SIGKILL)
-                await self.proc.wait()
-                kill_deadline = time.monotonic() + 0.5
-                while _is_process_group_alive(self.pgid) and time.monotonic() < kill_deadline:
-                    await asyncio.sleep(0.01)
-
+        # Process.wait can also wait for paused stdout/stderr pipes to disconnect.
+        # Once the child watcher has reaped the process, close those pipes explicitly.
+        while self.proc.returncode is None:
+            await asyncio.sleep(0.01)
+        self.proc._transport.close()
+        kill_deadline = time.monotonic() + 0.5
+        while _is_process_group_alive(self.pgid) and time.monotonic() < kill_deadline:
+            await asyncio.sleep(0.01)
         return self.proc.returncode
 
 
@@ -158,14 +165,11 @@ async def spawn_server_stdio(
         drongo_home=resolve_drongo_home(host_env),
         workspace_bound=server.isolation not in {"per-profile", "shared"},
     ) as launch:
-        child = await _spawn(
-            launch.argv,
-            launch_env,
-            launch.cwd,
-            SUBPROCESS_STREAM_LIMIT,
-            launch.descriptors,
-        )
         if launch.ready:
+            try:
+                child = await _spawn_seatbelt(launch.argv, launch_env, launch.cwd)
+            except OSError as exc:
+                raise ConfigError("Cannot start Seatbelt process owner.") from exc
             try:
                 assert child.stdout is not None
                 async with asyncio.timeout(5):
@@ -181,7 +185,40 @@ async def spawn_server_stdio(
                         "Seatbelt rejected the profile or failed before bootstrap readiness."
                     ) from exc
                 raise
-        return child
+            return child
+        return await _spawn(
+            launch.argv, launch_env, launch.cwd,
+            SUBPROCESS_STREAM_LIMIT, launch.descriptors,
+        )
+
+
+async def _spawn_seatbelt(
+    argv: Sequence[str], env: Mapping[str, str], cwd: Path | None,
+) -> ManagedProcess:
+    # The writer is private to Drongo. EOF survives SIGKILL and is never inherited upstream.
+    read_fd, write_fd = os.pipe()
+    try:
+        owner = Path(__file__).with_name("seatbelt_owner.py")
+        child = await _spawn(
+            (sys.executable, "-I", "-S", str(owner), str(read_fd), *argv),
+            env, cwd, SUBPROCESS_STREAM_LIMIT, (read_fd,),
+        )
+    except BaseException:
+        os.close(write_fd)
+        raise
+    finally:
+        os.close(read_fd)
+    child._owner_fd = write_fd
+
+    # Release our pipe even when the upstream exits on its own.
+    async def watch() -> None:
+        try:
+            await child.proc.wait()
+        finally:
+            child._close_owner_pipe()
+
+    asyncio.create_task(watch())
+    return child
 
 
 async def _spawn(
@@ -191,25 +228,30 @@ async def _spawn(
     stream_limit: int,
     pass_fds: tuple[int, ...] = (),
 ) -> ManagedProcess:
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=env,
-        cwd=str(cwd) if cwd is not None else None,
-        start_new_session=True,
-        limit=stream_limit,
-        pass_fds=pass_fds,
-    )
+    async def start() -> asyncio.subprocess.Process:
+        return await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+            cwd=str(cwd) if cwd is not None else None,
+            start_new_session=True,
+            limit=stream_limit,
+            pass_fds=pass_fds,
+        )
+    task = asyncio.create_task(start())
     try:
-        pgid = os.getpgid(proc.pid)
-    except ProcessLookupError:
-        pgid = proc.pid
-    return ManagedProcess(proc=proc, pgid=pgid)
+        proc = await asyncio.shield(task)
+    except asyncio.CancelledError:
+        [result] = await asyncio.gather(task, return_exceptions=True)
+        if isinstance(result, asyncio.subprocess.Process):
+            await ManagedProcess(result, result.pid).terminate_process_group()
+        raise
+    return ManagedProcess(proc, proc.pid)
 
 
-async def run_with_watchdog(
+async def run_with_watchdog[T](
     managed: ManagedProcess,
     coro: Awaitable[T],
     *,
@@ -219,6 +261,9 @@ async def run_with_watchdog(
     """Run an upstream coroutine with a hard timeout that reclaims the entire process group."""
     try:
         return await asyncio.wait_for(coro, timeout=timeout_ms / 1000.0)
+    except asyncio.CancelledError:
+        await managed.terminate_process_group(grace_period_s=grace_period_s)
+        raise
     except TimeoutError as exc:
         await managed.terminate_process_group(grace_period_s=grace_period_s)
         raise ProcessTimeoutError(timeout_ms) from exc

@@ -8,7 +8,7 @@ from sys import platform
 
 from drongo.config import ConfigError, SandboxConfig
 from drongo.sandbox.linux import compile_bwrap, probe_bwrap
-from drongo.sandbox.macos import SEATBELT_READY, seatbelt_launch
+from drongo.sandbox.macos import SEATBELT_READY, probe_seatbelt, seatbelt_launch
 
 __all__ = ["compile_bwrap", "prepare_sandbox", "probe_bwrap"]
 
@@ -62,3 +62,13 @@ async def prepare_sandbox(
         raise ConfigError(
             "OS sandbox requested but no backend is available on this platform."
         )
+
+
+async def probe_sandbox(network: str) -> str:
+    if platform == "linux":
+        await probe_bwrap(network)
+        return "bubblewrap"
+    if platform == "darwin":
+        await probe_seatbelt()
+        return "Seatbelt"
+    raise ConfigError("OS sandbox requested but no backend is available on this platform.")

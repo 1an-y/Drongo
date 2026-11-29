@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
@@ -230,18 +231,7 @@ def compile_seatbelt(
         raise ConfigError(f"Cannot compile Seatbelt profile: {exc}") from exc
 
 
-@contextmanager
-def seatbelt_launch(
-    policy: SandboxConfig,
-    command: str,
-    args: Sequence[str],
-    *,
-    search_path: str,
-    context: Mapping[str, str],
-    drongo_home: Path,
-    workspace_bound: bool,
-) -> Iterator[tuple[str, ...]]:
-    """Yield argv while the profile exists, until the launcher consumes readiness."""
+def seatbelt_executable() -> Path:
     try:
         backend = _canonical(SANDBOX_EXEC, strict=True)
         info = backend.stat()
@@ -258,6 +248,51 @@ def seatbelt_launch(
         raise ConfigError(
             f"OS sandbox backend unavailable: cannot resolve {SANDBOX_EXEC}."
         ) from exc
+    return backend
+
+
+async def probe_seatbelt() -> None:
+    backend = seatbelt_executable()
+    try:
+        child = await asyncio.create_subprocess_exec(
+            str(backend), "-p", "(version 1)(allow default)(deny network*)", "/usr/bin/true",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            env={"PATH": os.defpath, "LC_ALL": "C"},
+        )
+    except OSError as exc:
+        raise ConfigError("OS sandbox backend unavailable: cannot execute sandbox-exec.") from exc
+    try:
+        async with asyncio.timeout(5):
+            code = await child.wait()
+    except (asyncio.CancelledError, TimeoutError) as exc:
+        if child.returncode is None:
+            try:
+                child.kill()
+            except ProcessLookupError:
+                pass
+        await child.wait()
+        if isinstance(exc, TimeoutError):
+            raise ConfigError("Seatbelt capability probe timed out.") from exc
+        raise
+    if code:
+        raise ConfigError(f"OS sandbox backend cannot establish isolation (sandbox-exec exit {code}).")
+
+
+@contextmanager
+def seatbelt_launch(
+    policy: SandboxConfig,
+    command: str,
+    args: Sequence[str],
+    *,
+    search_path: str,
+    context: Mapping[str, str],
+    drongo_home: Path,
+    workspace_bound: bool,
+) -> Iterator[tuple[str, ...]]:
+    """Yield argv while the profile exists, until the launcher consumes readiness."""
+    backend = seatbelt_executable()
     if any(not Path(part).is_absolute() for part in search_path.split(os.pathsep)):
         raise ConfigError("Sandbox PATH must contain only absolute directories.")
     if "/" in command and not Path(command).is_absolute():

@@ -22,10 +22,10 @@ pytestmark = pytest.mark.skipif(
 @pytest.fixture
 def profiles(monkeypatch):
     """Inspect the real profile immediately before sandbox-exec opens it."""
-    spawn = manager._spawn
+    spawn = manager._spawn_seatbelt
     observed = []
 
-    async def inspect(argv, launch_env, cwd, limit, descriptors):
+    async def inspect(argv, launch_env, cwd):
         assert (
             Path(argv[0]) == macos.SANDBOX_EXEC.resolve(strict=True) and argv[1] == "-f"
         )
@@ -33,9 +33,9 @@ def profiles(monkeypatch):
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
         observed.append((path, path.read_text(), argv))
-        return await spawn(argv, launch_env, cwd, limit, descriptors)
+        return await spawn(argv, launch_env, cwd)
 
-    monkeypatch.setattr(manager, "_spawn", inspect)
+    monkeypatch.setattr(manager, "_spawn_seatbelt", inspect)
     return observed
 
 

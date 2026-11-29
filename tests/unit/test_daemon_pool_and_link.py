@@ -18,6 +18,7 @@ from drongo.integrity import (
 )
 from drongo.runtime.pool import (
     InstancePool,
+    PoolBindingError,
     PoolDriftLockedError,
     PoolIdentity,
 )
@@ -235,3 +236,81 @@ async def test_daemon_link_preserves_stdio_frames_above_asyncio_default_limit(
             assert (await asyncio.wait_for(received, timeout=5)).raw == payload
         finally:
             await writer.close()
+
+
+async def test_sandbox_pool_refuses_attach_at_replaced_workspace_inode():
+    pool = InstancePool()
+    creates = 0
+
+    async def factory(_key):
+        nonlocal creates
+        creates += 1
+
+        async def close():
+            pass
+
+        return object(), close
+
+    before = _identity(
+        isolation="per-workspace", workspace_path="/work", sandbox_workspace=("/work", 2, 10),
+    )
+    after = _identity(
+        isolation="per-workspace", workspace_path="/work", sandbox_workspace=("/work", 2, 11),
+    )
+    assert before.pool_key() == after.pool_key()
+    lease, _ = await pool.attach(before, factory)
+    try:
+        with pytest.raises(PoolBindingError) as error:
+            await pool.attach(after, factory)
+        assert error.value.entry is lease.entry
+        assert creates == lease.entry.attachments == 1
+    finally:
+        await pool.close()
+
+
+async def test_pool_cancels_creation_only_after_last_waiter_cancels():
+    pool = InstancePool()
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def factory(_key):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    first = asyncio.create_task(pool.attach(_identity(), factory))
+    await started.wait()
+    second = asyncio.create_task(pool.attach(_identity(), factory))
+    await asyncio.sleep(0)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert not stopped.is_set()
+    second.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await second
+    assert stopped.is_set()
+    assert not pool.entries()
+    await pool.close()
+
+
+async def test_pool_bounds_abandoned_in_flight_sandbox_work():
+    clock = _Clock()
+    pool = InstancePool(now_ms=clock)
+    closed = asyncio.Event()
+
+    async def factory(_key):
+        async def close():
+            closed.set()
+
+        return object(), close
+
+    lease, _ = await pool.attach(_identity(sandboxed=True), factory)
+    lease.begin_call()
+    lease.release()
+    assert not pool.reap_idle(100)
+    clock.now += 100
+    assert pool.reap_idle(100) == [lease.entry.pool_key]
+    await pool.close()
+    assert closed.is_set()

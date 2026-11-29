@@ -28,6 +28,7 @@ import os
 import secrets as _secrets
 import signal
 import socket
+import stat
 import sys
 from collections.abc import Mapping
 from functools import partial
@@ -69,6 +70,7 @@ from drongo.protocol import (
 from drongo.runtime import RuntimeSession
 from drongo.runtime.pool import (
     InstancePool,
+    PoolBindingError,
     PoolDriftLockedError,
     PoolEntry,
     PoolIdentity,
@@ -154,6 +156,7 @@ class _Attachment:
 
     async def forward(self, message) -> None:
         pump = self.pump
+        pump.daemon._check_pool_workspace(pump.entry)
         if message.kind is MessageKind.REQUEST:
             cached_initialize = (
                 message.method == "initialize" and pump.init_response is not None
@@ -422,6 +425,8 @@ class DaemonServer:
     async def _reap_loop(self, idle_ttl_ms: float) -> None:
         while True:
             await asyncio.sleep(_REAP_INTERVAL_S)
+            for entry in self.pool.entries():
+                self._check_pool_workspace(entry)
             self.pool.reap_idle(idle_ttl_ms)
             if self._http is not None:
                 await self._http.reap(idle_ttl_ms)
@@ -556,6 +561,7 @@ class DaemonServer:
                 ):
                     self._fan_out_drift(entry)
                     continue
+                self._check_pool_workspace(entry)
                 try:
                     self._check_launch(server, self._launch_cwd(entry.identity))
                 except (ConfigError, IntegrityError):
@@ -579,6 +585,28 @@ class DaemonServer:
         if identity.isolation in {"per-session", "per-workspace"}:
             return Path(identity.workspace_path)
         return self.cwd
+
+    @staticmethod
+    def _workspace_binding(workspace: str) -> tuple[str, int, int]:
+        try:
+            path = Path(workspace).resolve(strict=True)
+            info = path.stat()
+        except (OSError, RuntimeError) as exc:
+            raise ConfigError("Cannot resolve sandbox workspace.") from exc
+        if not stat.S_ISDIR(info.st_mode):
+            raise ConfigError("Sandbox workspace must be a directory.")
+        return str(path), info.st_dev, info.st_ino
+
+    def _check_pool_workspace(self, entry: PoolEntry) -> None:
+        binding = entry.identity.sandbox_workspace
+        if binding is None or entry.drift_locked:
+            return
+        try:
+            if self._workspace_binding(binding[0]) == binding:
+                return
+        except ConfigError:
+            pass
+        self._fan_out_drift(entry)
 
     def _check_launch(self, server: ServerConfig, cwd: Path | None) -> None:
         lock = load_lock_if_present(self.drongo_home / "drongo.lock")
@@ -611,25 +639,46 @@ class DaemonServer:
             workspace = control.get("workspace_path")
             if not isinstance(workspace, str) or not os.path.isabs(workspace):
                 raise ConfigError("Invalid workspace in daemon attachment.")
+            workspace = os.path.realpath(workspace)
+            sandboxed = server.sandbox is not None and server.sandbox.enabled
+            binding = None
+            if sandboxed and server.isolation in {"per-session", "per-workspace"}:
+                binding = self._workspace_binding(workspace)
             identity = PoolIdentity(
                 name,
                 launch_hash,
                 fingerprint_secrets(values),
                 server.isolation,
                 control.get("session_id"),
-                os.path.realpath(workspace),
+                workspace,
                 control.get("profile_name"),
+                sandbox_workspace=binding,
+                sandboxed=sandboxed,
             )
             cwd = self._launch_cwd(identity)
-            self._check_launch(server, cwd)
+            try:
+                self._check_launch(server, cwd)
+            except (ConfigError, IntegrityError):
+                entry = self.pool.find(identity)
+                if entry is not None and sandboxed:
+                    self._fan_out_drift(entry)
+                raise
 
             async def factory(_key: str):
-                return await self._spawn_instance(server, values, cwd)
+                handle, close = await self._spawn_instance(server, values, cwd)
+                try:
+                    if binding is not None and self._workspace_binding(workspace) != binding:
+                        raise ConfigError("Sandbox workspace changed during launch.")
+                except BaseException:
+                    await close()
+                    raise
+                return handle, close
 
             lease, _ = await self.pool.attach(identity, factory)
         except (
             ConfigError,
             KeyError,
+            PoolBindingError,
             TypeError,
             ValueError,
             OSError,
@@ -637,7 +686,9 @@ class DaemonServer:
             RemoteTransportError,
             PoolDriftLockedError,
             IntegrityError,
-        ):
+        ) as exc:
+            if isinstance(exc, PoolBindingError):
+                self._fan_out_drift(exc.entry)
             writer.write(
                 encode_control(
                     {
@@ -663,6 +714,8 @@ class DaemonServer:
         pump.attachments.add(attachment)
 
         def on_control(payload):
+            if payload.get("op") == "sandbox_timeout" and entry.identity.sandboxed:
+                self.pool.discard(entry)
             if payload.get("op") == "session_drift":
                 self._fan_out_drift(entry)
             if (
@@ -721,6 +774,15 @@ class DaemonServer:
         if entry.drift_locked or (pump is not None and pump.entry is not entry):
             return
         self.pool.mark_drift(entry)
+        if entry.identity.sandboxed:
+            try:
+                store = SQLiteWALStateStore(self.state_dir)
+                try:
+                    store.invalidate_server_leases(entry.identity.server_name)
+                finally:
+                    store.close()
+            except StateStoreError:
+                self._log("Unable to invalidate leases for drifted sandbox pool")
         if pump is not None:
             pump.broadcast_control({"op": "pool_drift"})
 

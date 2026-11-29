@@ -36,6 +36,8 @@ class PoolIdentity:
     session_id: str | None = None
     workspace_path: str | None = None
     profile_name: str | None = None
+    sandbox_workspace: tuple[str, int, int] | None = None
+    sandboxed: bool = False
 
     def pool_key(self) -> str:
         if self.isolation not in SUPPORTED_ISOLATION_MODES:
@@ -62,7 +64,8 @@ class PoolEntry:
     attachments: int = 0
     in_flight: int = 0
     drift_locked: bool = False
-    idle_since_ms: float | None = None  # monotonic ms, set when attachments drop to 0
+    idle_since_ms: float | None = None
+    detached_since_ms: float | None = None
 
     @property
     def idle_reclaimable(self) -> bool:
@@ -104,8 +107,12 @@ class InstancePool:
         self._entries: dict[str, PoolEntry] = {}
         self._now_ms = now_ms or _now_ms
         self._creating: dict[str, asyncio.Task[PoolEntry]] = {}
+        self._waiting: dict[asyncio.Task[PoolEntry], int] = {}
         self._closing: set[asyncio.Task[None]] = set()
         self._close_failed = False
+
+    def find(self, identity: PoolIdentity) -> PoolEntry | None:
+        return self._entries.get(identity.pool_key())
 
     # -- attach / release --------------------------------------------------------
 
@@ -119,32 +126,50 @@ class InstancePool:
         created = False
         if entry is None:
             task = self._creating.get(pool_key)
-            if task is None:
+            if task is None or task.cancelling():
                 task = asyncio.create_task(self._create(pool_key, identity, factory))
                 self._creating[pool_key] = task
-                task.add_done_callback(self._creation_done)
+                task.add_done_callback(lambda finished: self._creation_done(pool_key, finished))
                 created = True
-            entry = await asyncio.shield(task)
+            self._waiting[task] = self._waiting.get(task, 0) + 1
+            try:
+                entry = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if self._waiting[task] == 1:
+                    if not task.done():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                    if not task.cancelled() and task.exception() is None:
+                        abandoned = task.result()
+                        if abandoned.idle_reclaimable:
+                            self.discard(abandoned)
+                raise
+            finally:
+                self._waiting[task] -= 1
+                if not self._waiting[task]:
+                    del self._waiting[task]
+        if entry.identity.sandbox_workspace != identity.sandbox_workspace:
+            raise PoolBindingError(entry)
         if entry.drift_locked:
             raise PoolDriftLockedError(pool_key)
         entry.idle_since_ms = None
+        entry.detached_since_ms = None
         entry.attachments += 1
         lease = PoolLease(entry, self._make_release(entry), self._now_ms)
         return lease, created
 
     async def _create(self, key, identity, factory) -> PoolEntry:
-        try:
-            handle, closer = await factory(key)
-            entry = PoolEntry(
-                key, identity, handle, closer, idle_since_ms=self._now_ms()
-            )
-            self._entries[key] = entry
-            return entry
-        finally:
-            self._creating.pop(key, None)
+        handle, closer = await factory(key)
+        if self._creating.get(key) is not asyncio.current_task():
+            await closer()
+            raise asyncio.CancelledError
+        entry = PoolEntry(key, identity, handle, closer, idle_since_ms=self._now_ms())
+        self._entries[key] = entry
+        return entry
 
-    @staticmethod
-    def _creation_done(task: asyncio.Task[PoolEntry]) -> None:
+    def _creation_done(self, key: str, task: asyncio.Task[PoolEntry]) -> None:
+        if self._creating.get(key) is task:
+            self._creating.pop(key)
         if not task.cancelled():
             task.exception()
 
@@ -152,6 +177,7 @@ class InstancePool:
         def release() -> None:
             entry.attachments -= 1
             if entry.attachments == 0:
+                entry.detached_since_ms = self._now_ms()
                 if (
                     entry.drift_locked
                     or entry.identity.isolation == ISOLATION_PER_SESSION
@@ -171,13 +197,23 @@ class InstancePool:
 
     def reap_idle(self, idle_ttl_ms: float) -> list[str]:
         """Close instances with no attachments, no in-flight calls, and idle for
-        longer than the TTL. Returns the reaped pool keys."""
+        longer than the TTL. Also bound abandoned in-flight sandbox work."""
         now = self._now_ms()
         reaped: list[str] = []
         for key, entry in list(self._entries.items()):
-            if not entry.idle_reclaimable or entry.idle_since_ms is None:
-                continue
-            if now - entry.idle_since_ms >= idle_ttl_ms:
+            idle_expired = (
+                entry.idle_reclaimable
+                and entry.idle_since_ms is not None
+                and now - entry.idle_since_ms >= idle_ttl_ms
+            )
+            abandoned_expired = (
+                entry.identity.sandboxed
+                and entry.attachments == 0
+                and entry.in_flight > 0
+                and entry.detached_since_ms is not None
+                and now - entry.detached_since_ms >= idle_ttl_ms
+            )
+            if idle_expired or abandoned_expired:
                 self.discard(entry)
                 reaped.append(key)
         return reaped
@@ -207,7 +243,10 @@ class InstancePool:
         await entry.closer()
 
     async def close(self) -> None:
-        await asyncio.gather(*self._creating.values(), return_exceptions=True)
+        creating = tuple(self._creating.values())
+        for task in creating:
+            task.cancel()
+        await asyncio.gather(*creating, return_exceptions=True)
         for entry in self.entries():
             self.discard(entry)
         await asyncio.gather(*self._closing, return_exceptions=True)
@@ -246,3 +285,11 @@ class PoolDriftLockedError(Exception):
     def __init__(self, pool_key: str) -> None:
         super().__init__(f"pooled instance is drift-locked: {pool_key}")
         self.pool_key = pool_key
+
+
+class PoolBindingError(Exception):
+    """An existing pool key resolves to a different sandbox workspace."""
+
+    def __init__(self, entry: PoolEntry) -> None:
+        super().__init__("Pooled sandbox workspace binding changed")
+        self.entry = entry

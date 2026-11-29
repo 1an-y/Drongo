@@ -272,7 +272,11 @@ async def _run_live(
         upstream_writer = daemon_link[1]
 
         async def reclaim_daemon_link() -> None:
-            await daemon_link[1].close()
+            try:
+                if server.sandbox is not None and server.sandbox.enabled:
+                    await daemon_link[1].write_control({"op": "sandbox_timeout"})
+            finally:
+                await daemon_link[1].close()
 
         reclaim_upstream = reclaim_daemon_link
     elif server.is_remote:
@@ -294,7 +298,10 @@ async def _run_live(
         upstream_reader = StdioFrameReader(managed.stdout)
         upstream_writer = StdioFrameWriter(managed.stdin)
         reclaim_upstream = managed.terminate_process_group
-        stderr_task = asyncio.create_task(drain_stderr(managed.stderr, stderr=sys.stderr))
+        stderr_task = asyncio.create_task(drain_stderr(
+                managed.stderr, stderr=sys.stderr,
+                discard=server.sandbox is not None and server.sandbox.enabled,
+            ))
 
     try:
         bridge = StdioProtocolBridge(

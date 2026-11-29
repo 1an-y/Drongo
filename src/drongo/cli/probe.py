@@ -398,7 +398,10 @@ async def _probe_stdio_server(
         if managed.stdout is None or managed.stdin is None:
             raise ProbeFailureError("upstream was started without piped stdio")
         if managed.stderr is not None:
-            stderr_task = asyncio.create_task(drain_stderr(managed.stderr, stderr=sys.stderr))
+            stderr_task = asyncio.create_task(drain_stderr(
+                managed.stderr, stderr=sys.stderr,
+                discard=server.sandbox is not None and server.sandbox.enabled,
+            ))
         session = UpstreamProbe(
             reader=StdioFrameReader(managed.stdout),
             writer=StdioFrameWriter(managed.stdin),
