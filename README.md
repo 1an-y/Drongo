@@ -10,7 +10,7 @@
 
 Drongo is a declarative Model Context Protocol (MCP) control plane and runtime security gateway. Define your upstream servers once, sync their proxy entries across supported clients, and enforce the same tool policy when each client calls them. Drongo 1.0 freezes the configuration, lockfile, state ledger, CLI and protocol contracts for the 1.x series. Existing v0.5.0 and v0.6.0 configurations and locks carry forward without a mandatory relock. See the [1.0 contract](docs/SPEC-v1.0.0.md).
 
-| Capability | Drongo 1.0 support |
+| Capability | Drongo 1.1 support |
 | --- | --- |
 | Upstreams | Local stdio, remote Streamable HTTP and legacy SSE |
 | Integrity | RFC 8785 launch and tool hashes, declared supply-chain guarantees, remote TLS evidence, protocol and capability validation |
@@ -18,6 +18,7 @@ Drongo is a declarative Model Context Protocol (MCP) control plane and runtime s
 | Daemon and discovery | Same-user Unix sockets, authenticated loopback HTTP, four pool isolation modes and policy-filtered progressive tool discovery |
 | Remote authentication and recovery | OAuth PKCE loopback and manual login, single-flight refresh, upstream SSE resume and bounded downstream replay persisted in SQLite |
 | Process confinement | Opt-in Linux bubblewrap and macOS Seatbelt for local stdio, with fail-closed startup and `drongo doctor` diagnostics |
+| Operations | Filtered audit history, decision and latency statistics, and persistent emergency freeze with lease revocation and managed process reclamation |
 | Client adapters | Codex, Claude Code, VS Code, OpenCode, Antigravity, ZCode, Qoder and Hermes, with ownership checks and journaled rollback. Pi remains disabled pending a verified extension schema |
 | Runtime support | Python 3.12 or later. The release matrix covers Linux and macOS on Python 3.12 and 3.13 |
 
@@ -193,6 +194,12 @@ drongo approve revoke LEASE_ID
 
 Drongo checks current tool policy, parameter rules, integrity and the `UNKNOWN` ledger before a leased call. Pending approvals remain bound to their own sessions. Drift and tool-list changes revoke the server's leases.
 
+## Audit and emergency controls
+
+`drongo audit tail --n 20 --decision UNKNOWN --json` shows recent matching events. `drongo audit stats --window 24h --by server` reports request outcomes, approval wait time, sandbox startup time and unresolved executions.
+
+`drongo freeze` blocks new tool calls and revokes active leases. `drongo panic` also reclaims the daemon's managed upstreams and marks interrupted dispatches as `UNKNOWN`. The freeze persists across daemon restarts. Resume under normal policy with `drongo unfreeze --reason "incident reviewed"`. After verifying external side effects, use `drongo state resolve EXEC_ID --note "..."` for each unresolved execution. See the [1.1 contract](docs/SPEC-v1.1.0.md).
+
 ## Client sync adapters
 
 Drongo supports stdio and loopback HTTP endpoint entries for Codex, Claude Code, VS Code, OpenCode, Antigravity, ZCode, Qoder and Hermes. Set the adapter name and the platform's actual configuration path in `clients`. The [client configuration table](docs/SPEC-v0.4.md#3-客户端) lists the five new formats. Pi's adapter is disabled pending verification of an installed extension's config format.
@@ -260,6 +267,8 @@ drongo doctor
 - **Protect.** Each downstream session has its own policy, approvals, and execution ledger. The proxy checks protocol methods in both directions, validates tools before making them available, and applies default-deny policy to calls. Upstream drift can block the session.
 
 ### Explicit Non-Guarantees
+
+Emergency termination owns daemon-managed process trees and connections. An already running standalone process or remote service can continue an operation after the local transport closes. Operator reconciliation remains necessary for an UNKNOWN outcome. The process confinement limits below also apply to panic.
 
 - `path_under` is a lexical check with no filesystem I/O. Symlinks, hard links, mounts and upstream path resolution can change the actual target. Runtime confinement depends on the enabled OS sandbox, filesystem permissions and the resources explicitly granted to the process.
 - On macOS, the Seatbelt supervisor reclaims the upstream process group. Descendants that deliberately create a new group or call `setsid` can escape group cleanup. A `SIGKILL` between the creation of the temporary `.sb` file and supervisor startup can leave the `0600` profile behind. It contains policy rules and no secret values.

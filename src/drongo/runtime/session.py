@@ -921,9 +921,7 @@ class RuntimeSession:
         reason = record.get("decision_reason") or status.lower()
         await self._fail_preparation(ledger, exec_id, tool_name, approval_id, reason)
         if status == "CANCELLED":
-            if reason == "emergency_freeze":
-                payload = self._frozen_response(message, tool_name)
-            elif reason == "drift_locked":
+            if reason == "drift_locked":
                 payload = self._denied(
                     message.id, message.method, "LOCK_DRIFT", DrongoErrorCode.LOCK_DRIFT,
                     "session is drift locked; the pending approval was cancelled",
@@ -933,7 +931,7 @@ class RuntimeSession:
                 payload = self._denied(
                     message.id, message.method, "SERVER_NOT_READY",
                     DrongoErrorCode.SERVER_NOT_READY,
-                    "the pending approval was cancelled", tool=tool_name,
+                    "the pending approval was cancelled", tool=tool_name, approval_id=approval_id,
                 )
         else:  # DENIED by a human, or EXPIRED by the watchdog
             payload = approval_error(

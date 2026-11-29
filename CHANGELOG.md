@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.1.0]
+
+- **M33.** Added `audit tail` filters and `audit stats` summaries for decisions, approval waits, sandbox startup and unresolved executions. Retained the existing audit flags.
+- **M34.** Added same-user UDS emergency controls for persistent freeze, lease revocation and managed upstream termination. Interrupted dispatches remain blocked by `-32010` until resolved by an operator.
+- **M35.** Added native sandbox panic and v1.0.0 upgrade regression coverage. Existing locks and SQLite v3 history carry forward without a relock.
+
 ## [1.0.0]
 
 - **M31.** Froze the 1.x contract for configuration, integrity locks, the SQLite v3 ledger, CLI and JSON-RPC, client sync, OAuth, SSE replay and OS sandboxes. The deprecated `hub` invocation retains its successful exit and points to `daemon`. It is hidden from public help.
@@ -56,6 +62,7 @@
 - Client import with secret references and redacted integrity and sync plans. `sync` defaults to all enabled clients and reports launch fields it clears during explicit adoption.
 - Apache-2.0 packaging, Linux and macOS CI on Python 3.12 and 3.13, isolated wheel smoke tests, and Trusted Publishing workflows for TestPyPI and PyPI.
 
+[1.1.0]: https://github.com/1an-y/Drongo/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/1an-y/Drongo/compare/v0.6.0...v1.0.0
 [0.6.0]: https://github.com/1an-y/Drongo/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/1an-y/Drongo/compare/v0.4.0...v0.5.0
