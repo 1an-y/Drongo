@@ -25,6 +25,7 @@ from drongo.config import (
     resolve_server_secrets,
 )
 from drongo.config.errors import EXIT_PROBE_TIMEOUT
+from drongo.config.resolver import resolve_workspace_launch
 from drongo.integrity import IntegrityError, collect_all_tools
 from drongo.process import (
     ProcessTimeoutError,
@@ -228,7 +229,9 @@ async def probe_server(
     """
     if server.is_remote:
         return await _probe_remote_server(server, env=env, cwd=cwd, timeout_ms=timeout_ms)
-    return await _probe_stdio_server(server, env=env, cwd=cwd, timeout_ms=timeout_ms)
+    launch_server = (resolve_workspace_launch(server, cwd, env)
+                     if server.sandbox and server.sandbox.resources else server)
+    return await _probe_stdio_server(launch_server, env=env, cwd=cwd, timeout_ms=timeout_ms)
 
 
 def build_remote_endpoint(

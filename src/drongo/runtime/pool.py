@@ -12,6 +12,7 @@ tracks attachments, in-flight calls, idle age, and the pool-level drift state.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -38,13 +39,18 @@ class PoolIdentity:
     profile_name: str | None = None
     sandbox_workspace: tuple[str, int, int] | None = None
     sandboxed: bool = False
+    sandbox_resources: tuple[tuple[str, int], ...] = ()
 
     def pool_key(self) -> str:
         if self.isolation not in SUPPORTED_ISOLATION_MODES:
             raise PoolKeyError(f"Unknown isolation mode {self.isolation!r}")
+        launch_hash = self.l1_launch_hash
+        if self.sandbox_resources:
+            digest = hashlib.sha256(repr((launch_hash, self.sandbox_resources)).encode()).hexdigest()
+            launch_hash = f"sha256:{digest}"
         return derive_pool_key(
             server_name=self.server_name,
-            l1_launch_hash=self.l1_launch_hash,
+            l1_launch_hash=launch_hash,
             secret_fingerprint_sha256=self.secret_fingerprint_sha256,
             isolation=self.isolation,
             session_id=self.session_id,

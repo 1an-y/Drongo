@@ -402,9 +402,11 @@ class RuntimeSession:
             self._store.invalidate_target_leases(self.server_name, kind)
         self._audit("TARGET_LIST_CHANGED", kind=kind)
 
-    def configure_target_safety(self, *, sensitive_paths: tuple[str, ...], workspace_valid) -> None:
+    def configure_target_safety(self, *, sensitive_paths: tuple[str, ...], workspace_valid,
+                                resource_limited: bool = False) -> None:
         self._target_paths = sensitive_paths
         self._target_workspace_valid = workspace_valid
+        self._resource_limited = resource_limited
 
     def _target_scrub(self, value: Any) -> Any:
         paths = {f"PATH_{i}": path for i, path in enumerate(getattr(self, "_target_paths", ()))}
@@ -414,7 +416,9 @@ class RuntimeSession:
     def on_upstream_closed(self) -> None:
         """The upstream stream ended (exit, EOF, or reclamation)."""
         if isinstance(self._store, SQLiteWALStateStore):
-            self._store.mark_session_targets_unknown(self._session_id)
+            self._store.mark_session_targets_unknown(
+                self._session_id, all_dispatched=getattr(self, "_resource_limited", False),
+            )
         self._audit("UPSTREAM_CLOSED")
 
     def keep_serving_without_upstream(self) -> bool:
@@ -1476,6 +1480,8 @@ class RuntimeSession:
         """Move to CLOSED (from any live state) and audit the end of the session."""
         if self._state.state is RuntimeState.CLOSED:
             return
+        if getattr(self, "_resource_limited", False) and isinstance(self._store, SQLiteWALStateStore):
+            self._store.mark_session_targets_unknown(self._session_id, all_dispatched=True)
         self._transition(RuntimeState.CLOSED, reason)
         self._cancel_approvals("session_closed")
         self._audit("SESSION_CLOSED", reason=reason)

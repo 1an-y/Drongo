@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 from drongo.config.errors import ConfigError
 from drongo.config.loader import find_workspace_config, load_workspace_config
-from drongo.config.models import DrongoConfig, ResolvedEffectiveConfig, WorkspaceConfig
+from drongo.config.models import DrongoConfig, ResolvedEffectiveConfig, ServerConfig, WorkspaceConfig
 from drongo.config.paths import (
     resolve_drongo_state_dir,
     resolve_home_dir,
@@ -16,6 +17,24 @@ from drongo.config.paths import (
 )
 from drongo.config.trust import lookup_trusted_workspace_profile
 from drongo.policy import EffectivePolicy
+
+
+def workspace_launch_server(server: ServerConfig, workspace: WorkspaceConfig | None) -> ServerConfig:
+    limits = workspace.extra_sandbox_resources.get(server.name) if workspace else None
+    if limits is None:
+        return server
+    if server.sandbox is None or server.isolation not in {"per-session", "per-workspace"}:
+        raise ConfigError("Workspace resource limits require a workspace-bound sandbox.")
+    base = server.sandbox.resources
+    if any(key not in base or value > base[key] for key, value in limits.items()):
+        raise ConfigError("Workspace resource limits may only tighten service limits.")
+    return replace(server, sandbox=replace(server.sandbox, resources={**base, **limits}))
+
+
+def resolve_workspace_launch(server: ServerConfig, cwd: Path | None,
+                             env: Mapping[str, str] | None) -> ServerConfig:
+    path = find_workspace_config(resolve_workspace_dir(cwd), home=resolve_home_dir(env))
+    return workspace_launch_server(server, load_workspace_config(path) if path else None)
 
 
 def _require_defined_profile(
@@ -74,6 +93,10 @@ def resolve_effective_policy(
 
     if ws_path is not None:
         ws_config = load_workspace_config(ws_path)
+        for name in ws_config.extra_sandbox_resources:
+            if name not in config.servers:
+                raise ConfigError("Unknown server in workspace resource limits.")
+            workspace_launch_server(config.servers[name], ws_config)
         if ws_config.profile is not None:
             _require_defined_profile(
                 config,

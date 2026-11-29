@@ -867,17 +867,18 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
                 "AND status IN ('PENDING', 'APPROVED')", (now, server_name, prefix),
             )
 
-    def mark_session_targets_unknown(self, session_id: str) -> None:
+    def mark_session_targets_unknown(self, session_id: str, *, all_dispatched: bool = False) -> None:
         with self._translated(), self._immediate() as conn:
-            self._mark_targets_unknown(conn, session_id)
+            self._mark_targets_unknown(conn, session_id, all_dispatched=all_dispatched)
 
     @staticmethod
-    def _mark_targets_unknown(conn: sqlite3.Connection, session_id: str) -> list[str]:
+    def _mark_targets_unknown(conn: sqlite3.Connection, session_id: str, *,
+                              all_dispatched: bool = False) -> list[str]:
         rows = conn.execute(
             "UPDATE tool_executions SET state = 'UNKNOWN', error_code = -32010 "
             "WHERE session_id = ? AND state = 'DISPATCHED' AND "
-            "(tool_name GLOB ? OR tool_name GLOB ?) "
-            "RETURNING exec_id, server_name, tool_name", (session_id, *_TARGET_GLOBS),
+            "(? OR tool_name GLOB ? OR tool_name GLOB ?) "
+            "RETURNING exec_id, server_name, tool_name", (session_id, all_dispatched, *_TARGET_GLOBS),
         ).fetchall()
         now = _utc_now()
         for _, server, target in rows:

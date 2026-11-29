@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import sys
 import urllib.parse
 from collections.abc import Hashable, Mapping
 from pathlib import Path
@@ -457,17 +458,40 @@ def _validate_remote_url(name: str, raw_url: str, *, allow_insecure_http: bool) 
         )
 
 
+def _parse_sandbox_resources(raw: Any, *, field: str) -> dict[str, int]:
+    resources = _require_mapping(raw, field_name=field)
+    maximums = {
+        "max_pids": 2**31 - 1,
+        "max_memory_mb": (2**53 - 1) // 2**20,
+        "max_cpu_seconds": 2**31 - 1,
+        "max_file_size_mb": (2**53 - 1) // 2**20,
+        "max_open_files": 2**31 - 1,
+    }
+    _reject_unknown_keys(resources, frozenset(maximums), field_name=field)
+    if not resources or sys.platform != "linux":
+        raise ConfigError(f"Field '{field}' requires nonempty Linux sandbox limits.")
+    for key, value in resources.items():
+        if type(value) is not int or not 0 < value <= maximums[key]:
+            raise ConfigError(f"Field '{field}.{key}' must be a positive integer within range.")
+    return resources
+
+
 def _parse_sandbox(raw: Any, *, field: str, isolation: str) -> SandboxConfig:
     path_fields = ("ro_paths", "rw_paths", "deny_paths")
     sandbox = _require_mapping(raw, field_name=field)
     _reject_unknown_keys(
-        sandbox, frozenset((*path_fields, "enabled", "network", "env_passthrough")),
+        sandbox, frozenset((*path_fields, "enabled", "network", "env_passthrough", "resources")),
         field_name=field,
     )
     enabled = _require_bool(sandbox.get("enabled", False), field_name=f"{field}.enabled")
     network = _require_str(sandbox.get("network", "none"), field_name=f"{field}.network")
     if network not in {"none", "outbound"}:
         raise ConfigError(f"Field '{field}.network' must be 'none' or 'outbound'.")
+    resources = {}
+    if "resources" in sandbox:
+        if not enabled:
+            raise ConfigError(f"Field '{field}.resources' requires an enabled sandbox.")
+        resources = _parse_sandbox_resources(sandbox["resources"], field=f"{field}.resources")
 
     paths: dict[str, tuple[str, ...]] = {}
     for key in path_fields:
@@ -505,6 +529,7 @@ def _parse_sandbox(raw: Any, *, field: str, isolation: str) -> SandboxConfig:
         rw_paths=paths["rw_paths"],
         deny_paths=paths["deny_paths"],
         env_passthrough=env_passthrough,
+        resources=resources,
     )
 
 
@@ -1085,7 +1110,7 @@ def load_workspace_config(path: Path) -> WorkspaceConfig:
         )
 
     allowed = frozenset({
-        "schema_version", "profile", "extra_deny", "extra_require_approval", "extra_param_rules", "extra_resource_rules", "extra_prompt_rules",
+        "schema_version", "profile", "extra_deny", "extra_require_approval", "extra_param_rules", "extra_resource_rules", "extra_prompt_rules", "extra_sandbox_resources",
     })
     _reject_unknown_keys(root, allowed, field_name=str(path))
     _require_keys(root, frozenset({"schema_version"}), field_name=str(path))
@@ -1113,4 +1138,10 @@ def load_workspace_config(path: Path) -> WorkspaceConfig:
         ),
         extra_resource_rules=_parse_target_rules(root.get("extra_resource_rules", []), field="extra_resource_rules", resource=True, tightening=True),
         extra_prompt_rules=_parse_target_rules(root.get("extra_prompt_rules", []), field="extra_prompt_rules", resource=False, tightening=True),
+        extra_sandbox_resources={
+            name: _parse_sandbox_resources(limits, field=f"extra_sandbox_resources.{name}")
+            for name, limits in _require_mapping(
+                root.get("extra_sandbox_resources", {}), field_name="extra_sandbox_resources"
+            ).items()
+        },
     )

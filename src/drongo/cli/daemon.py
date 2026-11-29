@@ -50,6 +50,7 @@ from drongo.config import (
     ServerConfig,
     load_config,
 )
+from drongo.config.resolver import resolve_workspace_launch
 from drongo.integrity import (
     IntegrityError,
     compute_l1_launch_hash,
@@ -691,8 +692,13 @@ class DaemonServer:
             return
         try:
             if self._workspace_binding(binding[0]) == binding:
-                return
-        except ConfigError:
+                if not entry.identity.sandbox_resources:
+                    return
+                server = self.config.servers[entry.identity.server_name]
+                launch_server = resolve_workspace_launch(server, Path(binding[0]), self.env)
+                if launch_server.sandbox and tuple(sorted(launch_server.sandbox.resources.items())) == entry.identity.sandbox_resources:
+                    return
+        except (ConfigError, KeyError):
             pass
         self._fan_out_drift(entry)
 
@@ -732,6 +738,7 @@ class DaemonServer:
             if not isinstance(workspace, str) or not os.path.isabs(workspace):
                 raise ConfigError("Invalid workspace in daemon attachment.")
             workspace = os.path.realpath(workspace)
+            launch_server = resolve_workspace_launch(server, Path(workspace), self.env)
             sandboxed = server.sandbox is not None and server.sandbox.enabled
             binding = None
             if sandboxed and server.isolation in {"per-session", "per-workspace"}:
@@ -746,6 +753,8 @@ class DaemonServer:
                 control.get("profile_name"),
                 sandbox_workspace=binding,
                 sandboxed=sandboxed,
+                sandbox_resources=(tuple(sorted(launch_server.sandbox.resources.items()))
+                                   if sandboxed else ()),
             )
             cwd = self._launch_cwd(identity)
             try:
@@ -757,7 +766,7 @@ class DaemonServer:
                 raise
 
             async def factory(_key: str):
-                handle, close = await self._spawn_instance(server, values, cwd)
+                handle, close = await self._spawn_instance(launch_server, values, cwd)
                 try:
                     if binding is not None and self._workspace_binding(workspace) != binding:
                         raise ConfigError("Sandbox workspace changed during launch.")

@@ -35,6 +35,7 @@ from drongo.config import (
     resolve_effective_policy,
     resolve_server_secrets,
 )
+from drongo.config.resolver import workspace_launch_server
 from drongo.integrity import (
     LOCK_FILENAME,
     STATE_OK,
@@ -469,8 +470,10 @@ async def run_wrap(
     binding = workspace_identity()
     home = Path((os.environ if env is None else env).get("HOME", str(Path.home())))
     paths = (str(state_dir), str(drongo_home), *(str(home / name) for name in (".ssh", ".gnupg", ".aws")))
+    launch_server = workspace_launch_server(config.servers[server_name], resolved.workspace_config)
     session.configure_target_safety(sensitive_paths=paths,
-                                    workspace_valid=lambda: binding is not None and workspace_identity() == binding)
+                                    workspace_valid=lambda: binding is not None and workspace_identity() == binding,
+                                    resource_limited=bool(launch_server.sandbox and launch_server.sandbox.resources))
     if session_observer is not None:
         session_observer(session)
     heartbeat_stop = asyncio.Event()
@@ -506,7 +509,7 @@ async def run_wrap(
                         "(fail-closed, SPEC-v0.3 §1.3)"
                     )
             return await _run_live(
-                server=config.servers[server_name],
+                server=launch_server,
                 env=env,
                 cwd=cwd,
                 session=session,

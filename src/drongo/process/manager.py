@@ -21,6 +21,7 @@ from drongo.config import (
     resolve_drongo_home,
 )
 from drongo.process.env import build_clean_env, build_server_env
+from drongo.process.linux_limits import BOOTSTRAP, PidCgroup, check_rlimits
 from drongo.sandbox import prepare_sandbox
 
 SUBPROCESS_STREAM_LIMIT = 16 * 1024 * 1024 + 1024
@@ -65,6 +66,7 @@ class ManagedProcess:
         self.pgid = pgid
         self._owner_fd: int | None = None
         self._termination: asyncio.Task[int | None] | None = None
+        self._cgroup: PidCgroup | None = None
 
     @property
     def stdin(self) -> asyncio.StreamWriter | None:
@@ -111,6 +113,8 @@ class ManagedProcess:
             while _is_process_group_alive(self.pgid) and time.monotonic() < deadline:
                 await asyncio.sleep(0.02)
             _signal_process_group(self.pgid, signal.SIGKILL)
+        if self._cgroup is not None:
+            self._cgroup.kill()
 
         # Process.wait can also wait for paused stdout/stderr pipes to disconnect.
         # Once the child watcher has reaped the process, close those pipes explicitly.
@@ -120,6 +124,8 @@ class ManagedProcess:
         kill_deadline = time.monotonic() + 0.5
         while _is_process_group_alive(self.pgid) and time.monotonic() < kill_deadline:
             await asyncio.sleep(0.01)
+        if self._cgroup is not None:
+            await self._cgroup.close()
         return self.proc.returncode
 
 
@@ -237,10 +243,54 @@ async def spawn_server_stdio(
                 await child.terminate_process_group()
                 raise
             return child
+        if policy.resources:
+            return await _spawn_limited(launch.argv, launch_env, launch.cwd,
+                                        launch.descriptors, policy.resources)
         return await _spawn(
             launch.argv, launch_env, launch.cwd,
             SUBPROCESS_STREAM_LIMIT, launch.descriptors,
         )
+
+
+async def _spawn_limited(argv, env, cwd, descriptors, resources) -> ManagedProcess:
+    limits = check_rlimits(resources)
+    group = PidCgroup(resources['max_pids']) if 'max_pids' in resources else None
+    child = None
+    write_fd = None
+    try:
+        read_fd, write_fd = os.pipe()
+        reader = asyncio.StreamReader()
+        protocol = asyncio.StreamReaderProtocol(reader)
+        with os.fdopen(read_fd, 'rb') as pipe:
+            transport, _ = await asyncio.get_running_loop().connect_read_pipe(lambda: protocol, pipe)
+            try:
+                membership = str(group.path / 'cgroup.procs') if group is not None else ''
+                child = await _spawn(
+                    (sys.executable, '-I', '-S', '-c', BOOTSTRAP, str(write_fd),
+                     membership, json.dumps(limits), *argv), env, cwd,
+                    SUBPROCESS_STREAM_LIMIT, (*descriptors, write_fd),
+                )
+                child._cgroup = group
+                os.close(write_fd)
+                write_fd = None
+                async with asyncio.timeout(5):
+                    if await reader.read(1) != b'1':
+                        raise ConfigError('Cannot install sandbox resource limits.')
+            finally:
+                transport.close()
+        return child
+    except BaseException as exc:
+        if child is not None:
+            await child.terminate_process_group()
+        elif group is not None:
+            group.kill()
+            await group.close()
+        if isinstance(exc, (OSError, TimeoutError)):
+            raise ConfigError('Cannot start the Linux sandbox resource launcher.') from exc
+        raise
+    finally:
+        if write_fd is not None:
+            os.close(write_fd)
 
 
 async def _spawn_seatbelt(

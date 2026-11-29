@@ -297,6 +297,8 @@ def compile_bwrap(
             *(home / name for name in (".ssh", ".gnupg", ".aws")),
             *(_configured_path(raw, context) for raw in policy.deny_paths),
         }
+        if "max_pids" in policy.resources:
+            deny_inputs.add(Path("/sys/fs/cgroup"))
         if any(not path.is_absolute() for path in deny_inputs):
             raise ConfigError("Sandbox protected paths must be absolute.")
         denied = deny_inputs | {path.resolve() for path in deny_inputs}

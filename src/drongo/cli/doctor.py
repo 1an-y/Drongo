@@ -14,6 +14,7 @@ from drongo.config import (
     load_config,
 )
 from drongo.process import probe_sandbox
+from drongo.process.linux_limits import probe_resource_limits
 
 
 async def check_sandboxes(config: DrongoConfig, *, optional: bool = False) -> bool:
@@ -37,10 +38,17 @@ async def check_sandboxes(config: DrongoConfig, *, optional: bool = False) -> bo
         else:
             checks[network] = True
             print(f"  {network}: READY - {backend}")
+    resources_ok = True
     for name, isolation, policy in enabled:
         result = "READY" if checks[policy.network] else "UNAVAILABLE"
+        if result == "READY" and policy.resources:
+            try:
+                probe_resource_limits(policy.resources)
+            except ConfigError as exc:
+                resources_ok = False
+                result = f"UNAVAILABLE - {exc}"
         print(f"  [{name}] {result} (network={policy.network}, isolation={isolation})")
-    return all(checks.values()) or not (enabled or required)
+    return resources_ok and (all(checks.values()) or not (enabled or required))
 
 
 async def run_doctor(*, drongo_home: Path, env: Mapping[str, str] | None) -> int:

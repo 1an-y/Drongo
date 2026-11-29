@@ -98,6 +98,8 @@ def build_l1_launch_payload(server: ServerConfig) -> dict[str, Any]:
             "deny_paths": sorted(set(sandbox.deny_paths)),
             "env_passthrough": sorted(set(sandbox.env_passthrough)),
         }
+        if sandbox.resources:
+            payload["sandbox"]["resources"] = sandbox.resources
     return payload
 
 

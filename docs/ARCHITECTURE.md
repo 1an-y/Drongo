@@ -143,3 +143,7 @@ CLI 读取 JSONL 审计流并将 UNKNOWN 数从 SQLite 单独读取。daemon 的
 ## v1.2.0 资源与提示词
 
 `policy/` 解析纯词法 URI 和提示词参数。运行时对两类请求复用审批、租约、执行账本和出口脱敏，以带类型目标身份隔离各请求种类。字段和状态语义见 [ADR-016](adr/ADR-016-resource-and-prompt-governance.md)。
+
+## v1.3.0 资源限制与出口脱敏
+
+`config` 解析服务级 `sandbox.resources` 和工作区收紧。`integrity` 将声明的配额纳入 L1，`runtime` 池键区分有效配额。`process` 维护 Linux 受委派 cgroup 与子进程 `rlimit`，`sandbox` 继续负责编译隔离挂载与命名空间。自定义出口规则在内置脱敏后应用。持久化的审计和 SSE 使用处理后的数据，保持 `storage` 的标准库边界。见 [v1.3.0 增量契约](SPEC-v1.3.0.md)。

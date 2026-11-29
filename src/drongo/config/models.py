@@ -48,6 +48,7 @@ class SandboxConfig:
     rw_paths: tuple[str, ...] = ()
     deny_paths: tuple[str, ...] = ()
     env_passthrough: tuple[str, ...] = ()
+    resources: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,6 +189,7 @@ class WorkspaceConfig:
     extra_param_rules: tuple[ParamRule, ...] = ()
     extra_resource_rules: tuple[TargetRule, ...] = ()
     extra_prompt_rules: tuple[TargetRule, ...] = ()
+    extra_sandbox_resources: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
