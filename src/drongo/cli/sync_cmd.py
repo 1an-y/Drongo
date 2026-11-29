@@ -18,7 +18,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from drongo.config import EXIT_CONFLICT, EXIT_OK, ConfigError, load_config
+from drongo.config import EXIT_CONFLICT, EXIT_OK, ConfigError, DrongoConfig, load_config
+from drongo.runtime.egress import mask_audit_fields
 from drongo.storage import OUTCOME_INFO, AuditSink, redact, scrub_text
 from drongo.sync.adapters.base import UPSTREAM_FIELDS
 from drongo.sync.engine import ClientPlan, PlannedAction, SyncEngine
@@ -159,13 +160,16 @@ def conflict_hint(clients: Sequence[ClientPlan]) -> str:
 class _LazyAudit:
     """The audit log, opened on its first event: a sync with nothing to do leaves no empty file."""
 
-    def __init__(self, path: Path) -> None:
-        self._path = path
+    def __init__(self, config: DrongoConfig) -> None:
+        self._config = config
         self._sink: AuditSink | None = None
 
     def record(self, event: str, *, outcome: str = OUTCOME_INFO, **fields: Any) -> dict[str, Any]:
         if self._sink is None:
-            self._sink = AuditSink(self._path)
+            self._sink = AuditSink(
+                self._config.defaults.audit_log,
+                mask_fields=lambda fields: mask_audit_fields(fields, self._config.redaction),
+            )
         return self._sink.record(event, outcome=outcome, **fields)
 
     def close(self) -> None:
@@ -251,7 +255,7 @@ def run_sync(
     """Run a sync, a recovery or a rollback; errors keep their exit code (`SyncError.exit_code`)."""
     config = load_config(drongo_home / "drongo.yaml", cwd=cwd, env=env)
     # Only a dry run leaves no audit trace; a recovery and a rollback are audited like a sync.
-    audit = _LazyAudit(config.defaults.audit_log) if not options.dry_run else None
+    audit = _LazyAudit(config) if not options.dry_run else None
     engine = SyncEngine(config=config, state_dir=state_dir, env=env, cwd=cwd, audit=audit, endpoint=options.endpoint)
     try:
         if options.mode == MODE_RECOVER:

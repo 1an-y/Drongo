@@ -36,6 +36,7 @@ from drongo.config import (
     resolve_server_secrets,
 )
 from drongo.config.resolver import workspace_launch_server
+from drongo.config.redaction import RedactionRule
 from drongo.integrity import (
     LOCK_FILENAME,
     STATE_OK,
@@ -48,6 +49,7 @@ from drongo.integrity import (
     load_lock_if_present,
 )
 from drongo.process import spawn_server_stdio
+from drongo.runtime.egress import mask_audit_fields
 from drongo.runtime import (
     LaunchMode,
     RuntimeSession,
@@ -409,6 +411,7 @@ async def run_wrap(
     bridge_observer: Callable[[StdioProtocolBridge], None] | None = None,
     daemon_mode: str = "auto",
     handle_signals: bool = True,
+    redaction_rules: Callable[[], tuple[RedactionRule, ...]] | None = None,
 ) -> int:
     """Serve one MCP client session for `server_name` until it closes its side.
 
@@ -444,7 +447,9 @@ async def run_wrap(
         cwd=cwd,
     )
 
-    audit = AuditSink(config.defaults.audit_log)
+    rules = config.redaction + config.servers[server_name].redaction
+    rule_source = redaction_rules if redaction_rules is not None else lambda: rules
+    audit = AuditSink(config.defaults.audit_log, mask_fields=lambda fields: mask_audit_fields(fields, rule_source()))
     session = RuntimeSession(
         server_name=server_name,
         effective_policy=resolved.effective_policy,
@@ -458,6 +463,7 @@ async def run_wrap(
         audit=audit,
         store=store,
         drift_details=drift_details,
+        redaction_rules=rule_source,
     )
     workspace = resolved.workspace_dir
     def workspace_identity():

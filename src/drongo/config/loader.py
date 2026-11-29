@@ -38,6 +38,7 @@ from drongo.config.paths import (
     resolve_home_dir,
     validate_placeholders,
 )
+from drongo.config.redaction import RedactionRule, compile_mask_pattern
 from drongo.policy import validate_pattern
 from drongo.policy.parameters import ParamRule, normalize_host
 from drongo.policy.targets import TargetRule
@@ -567,6 +568,46 @@ def _parse_oauth(raw: Any, *, field: str) -> OAuthConfig:
     return OAuthConfig(enabled, issuer, oauth["client_id"], oauth.get("client_secret"), tuple(sorted(set(scopes))), store, margin)
 
 
+
+def _parse_redaction(raw: Any, *, field: str) -> tuple[RedactionRule, ...]:
+    block = _require_mapping(raw, field_name=field)
+    _reject_unknown_keys(block, frozenset({"rules", "placeholder"}), field_name=field)
+
+    def marker(value: Any, location: str) -> str:
+        if not isinstance(value, str) or not re.fullmatch(r"\[REDACTED(?::[A-Z0-9_]{1,32})?\]", value):
+            raise ConfigError(f"Field '{location}' must be a fixed redaction marker.")
+        return value
+
+    default = marker(block.get("placeholder", "[REDACTED]"), f"{field}.placeholder")
+    rules = block.get("rules", [])
+    if not isinstance(rules, list) or len(rules) > 16:
+        raise ConfigError(f"Field '{field}.rules' must be a list of at most 16 rules.")
+    parsed: dict[str, RedactionRule] = {}
+    for index, entry in enumerate(rules):
+        location = f"{field}.rules[{index}]"
+        rule = _require_mapping(entry, field_name=location)
+        _reject_unknown_keys(rule, frozenset({"name", "pattern", "fields", "replacement"}), field_name=location)
+        name = rule.get("name")
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) or name in parsed:
+            raise ConfigError(f"Field '{location}.name' must be a unique rule identifier.")
+        if ("pattern" in rule) == ("fields" in rule):
+            raise ConfigError(f"Field '{location}' requires exactly one of 'pattern' or 'fields'.")
+        replacement = marker(rule.get("replacement", default), f"{location}.replacement")
+        if "pattern" in rule:
+            pattern = _require_str(rule["pattern"], field_name=f"{location}.pattern")
+            try:
+                compiled = compile_mask_pattern(pattern)
+            except ValueError as exc:
+                raise ConfigError(f"Field '{location}.pattern': {exc}.") from None
+            parsed[name] = RedactionRule(name, replacement, pattern=compiled)
+        else:
+            fields = _require_str_list(rule["fields"], field_name=f"{location}.fields")
+            if not 0 < len(fields) <= 32 or any(not 0 < len(key) <= 128 or not key.isprintable() for key in fields):
+                raise ConfigError(f"Field '{location}.fields' requires 1–32 printable field names.")
+            parsed[name] = RedactionRule(name, replacement, fields=frozenset(key.casefold() for key in fields))
+    return tuple(parsed.values())
+
+
 def _parse_server(name: str, raw_server: Any) -> ServerConfig:
     if not name or any(ch in name for ch in (".", "*", "?")) or any(ch.isspace() for ch in name):
         raise ConfigError(
@@ -591,6 +632,7 @@ def _parse_server(name: str, raw_server: Any) -> ServerConfig:
             "allow_insecure_http",
             "sandbox",
             "oauth",
+            "redaction",
         }
     )
     required = frozenset({"integrity"})
@@ -756,6 +798,7 @@ def _parse_server(name: str, raw_server: Any) -> ServerConfig:
         allow_insecure_http=allow_insecure_http,
         sandbox=sandbox,
         oauth=oauth,
+        redaction=_parse_redaction(smap.get("redaction", {}), field=f"{field}.redaction"),
     )
 
 
@@ -997,7 +1040,7 @@ def load_config(
     """Strictly parse and validate drongo.yaml without eagerly resolving secret values."""
     root = _load_yaml_mapping(config_path)
     allowed_top = frozenset(
-        {"schema_version", "defaults", "servers", "profiles", "clients", "daemon", "resource_rules", "prompt_rules"}
+        {"schema_version", "defaults", "servers", "profiles", "clients", "daemon", "resource_rules", "prompt_rules", "redaction"}
     )
     required_top = frozenset({"schema_version", "defaults", "servers", "profiles"})
     _reject_unknown_keys(root, allowed_top, field_name="root")
@@ -1055,6 +1098,7 @@ def load_config(
         daemon=daemon,
         resource_rules=_parse_target_rules(root.get("resource_rules", []), field="resource_rules", resource=True),
         prompt_rules=_parse_target_rules(root.get("prompt_rules", []), field="prompt_rules", resource=False),
+        redaction=_parse_redaction(root.get("redaction", {}), field="redaction"),
     )
 
 

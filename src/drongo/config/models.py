@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from drongo.config.paths import expand_placeholders
+from drongo.config.redaction import RedactionRule
 from drongo.policy import EffectivePolicy, ProfilePolicy
 from drongo.policy.parameters import ParamRule
 from drongo.policy.targets import TargetRule
@@ -82,6 +83,7 @@ class ServerConfig:
     allow_insecure_http: bool = False
     sandbox: SandboxConfig | None = None
     oauth: OAuthConfig | None = None
+    redaction: tuple[RedactionRule, ...] = ()
 
     @property
     def is_remote(self) -> bool:
@@ -177,6 +179,7 @@ class DrongoConfig:
     daemon: DaemonConfig = field(default_factory=DaemonConfig)
     resource_rules: tuple[TargetRule, ...] = ()
     prompt_rules: tuple[TargetRule, ...] = ()
+    redaction: tuple[RedactionRule, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

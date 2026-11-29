@@ -40,6 +40,7 @@ from drongo.policy import (
 from drongo.policy.engine import evaluate_target
 from drongo.policy.discovery import DEFINITIONS, DESCRIBE, visible_discovery_tools
 from drongo.policy.parameters import lexical_path
+from drongo.config.redaction import RedactionRule
 from drongo.protocol import (
     JSONRPC_INTERNAL_ERROR,
     JSONRPC_INVALID_PARAMS,
@@ -58,7 +59,7 @@ from drongo.protocol import (
     method_not_allowed_error,
 )
 from drongo.protocol.policy_matrix import GOVERNED_METHODS, TARGET_METHODS
-from drongo.runtime.egress import redact_secret_values
+from drongo.runtime.egress import mask_response, redact_secret_values
 from drongo.runtime.launch import LaunchMode
 from drongo.runtime.state import NOT_READY_STATES, RuntimeState, ServerRuntimeState
 from drongo.storage.sqlite_state import target_ledger_kind
@@ -201,6 +202,7 @@ class RuntimeSession:
         workspace: str = "",
         drift_details: Sequence[str] = (),
         send_to_client: SendToClient | None = None,
+        redaction_rules: Callable[[], tuple[RedactionRule, ...]] = tuple,
     ) -> None:
         if on_list_changed not in LIST_CHANGED_MODES:
             raise ValueError(
@@ -224,6 +226,7 @@ class RuntimeSession:
         self._pending_pool_drift: str | None = None
         self._forward_client: ForwardClient | None = None
         self._secrets: dict[str, str] = {}
+        self._redaction_rules = redaction_rules
         self._generation = 0
         #: client_id -> (exec_id, tool_name) for calls this session has dispatched and
         #: whose upstream response has not closed the ledger record yet (SPEC-v0.2 §6.2).
@@ -1061,12 +1064,13 @@ class RuntimeSession:
                     "APPROVAL_LEDGER_ERROR", outcome=OUTCOME_DENIED, exec_id=exec_id,
                     tool=tool_name, details={"cause": repr(exc)},
                 )
-        if inflight is not None and target_ledger_kind(inflight[1]) is not None:
+        if inflight is not None and not self._redaction_rules() and target_ledger_kind(inflight[1]) is not None:
             return {**payload, **{key: self._target_scrub(payload[key]) for key in ("result", "error") if key in payload}}
         return self.redact_outbound(payload)
 
     def redact_outbound(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        if not self._secrets:
+        rules = self._redaction_rules()
+        if not self._secrets and not rules:
             return dict(payload)
         try:
             redacted = dict(payload)
@@ -1089,12 +1093,17 @@ class RuntimeSession:
                     redactions=[f"{key}={count}" for key, count in sorted(redactions.items())],
                     total=total,
                 )
+            if rules:
+                for field in ("result", "error", "params"):
+                    if field in redacted:
+                        redacted[field] = self._target_scrub(redacted[field])
+                return mask_response(redacted, rules)
             return redacted
         except Exception as exc:
             # Never let a redaction failure leak secrets: the client gets an internal
             # error instead of the upstream content.
             self._audit(
-                "EGRESS_REDACTION_FAILED", outcome=OUTCOME_DENIED, details={"cause": repr(exc)}
+                "EGRESS_REDACTION_FAILED", outcome=OUTCOME_DENIED, details={"cause": type(exc).__name__}
             )
             return make_error_response(
                 payload.get("id"), JSONRPC_INTERNAL_ERROR, "Response redaction failed"

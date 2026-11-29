@@ -159,6 +159,7 @@ class DownstreamHttp:
     def __init__(
         self, token: str, run: Runner, has_server: Callable[[str], bool],
         *, replay: ReplayStore | None = None, cursor_error: type[Exception] = LookupError,
+        filter_replay: Callable[[str, bytes], bytes] | None = None,
     ) -> None:
         self.token = token
         self.run = run
@@ -166,6 +167,7 @@ class DownstreamHttp:
         self.sessions: dict[str, HttpSession] = {}
         self.replay = replay
         self.cursor_error = cursor_error
+        self.filter_replay = filter_replay
 
     async def close(self) -> None:
         sessions = list(self.sessions.values())
@@ -437,6 +439,12 @@ class DownstreamHttp:
         if owner != server or headers.get("mcp-protocol-version", version) != version:
             await self._replay_unavailable(writer)
             return
+        if self.filter_replay is not None:
+            try:
+                rows = [(event_id, self.filter_replay(server, data)) for event_id, data in rows]
+            except (ValueError, TypeError, RecursionError, FrameTooLargeError):
+                await self._replay_unavailable(writer)
+                return
         session = self.sessions.get(ident)
         if session is not None and session.task.done():
             session = None

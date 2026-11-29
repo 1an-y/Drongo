@@ -59,6 +59,8 @@ from drongo.integrity import (
     load_lock_if_present,
 )
 from drongo.process import spawn_server_stdio
+from drongo.runtime.egress import mask_audit_fields, mask_response
+from drongo.storage.redact import redact
 from drongo.protocol import (
     MAX_FRAME_BYTES,
     DrongoErrorCode,
@@ -383,7 +385,7 @@ class DaemonServer:
             self.drongo_home / "drongo.yaml", cwd=self.cwd, env=self.env
         )
         self._frozen = self._check_store()
-        self._audit = AuditSink(self.config.defaults.audit_log)
+        self._audit = self._make_audit(self.config)
 
         self.state_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self.state_dir, 0o700)
@@ -421,6 +423,7 @@ class DaemonServer:
                     self._run_http_session,
                     lambda name: name in self.config.servers,
                     replay=self._replay_store, cursor_error=ReplayCursorError,
+                    filter_replay=self._filter_replay,
                 )
                 self._http_server = await asyncio.start_server(
                     self._accept_http, "127.0.0.1", http.bind_port
@@ -655,7 +658,7 @@ class DaemonServer:
                     self._check_launch(server, self._launch_cwd(entry.identity))
                 except (ConfigError, IntegrityError):
                     self._fan_out_drift(entry)
-            audit = AuditSink(config.defaults.audit_log)
+            audit = self._make_audit(config)
             try:
                 audit.record("DAEMON_RELOAD")
             except OSError:
@@ -921,7 +924,27 @@ class DaemonServer:
             session_observer=configure_egress,
             daemon_mode="require",
             handle_signals=False,
+            redaction_rules=lambda: self._redaction_rules(name),
         )
+
+    def _redaction_rules(self, name: str):
+        server = self.config.servers.get(name)
+        return self.config.redaction + (server.redaction if server else ())
+
+    @staticmethod
+    def _make_audit(config: DrongoConfig) -> AuditSink:
+        def transform(fields):
+            server = config.servers.get(fields.get('server'))
+            return mask_audit_fields(fields, config.redaction + (server.redaction if server else ()))
+
+        return AuditSink(config.defaults.audit_log, mask_fields=transform)
+
+    def _filter_replay(self, server: str, data: bytes) -> bytes:
+        rules = self._redaction_rules(server)
+        if not rules:
+            return data
+        payload = mask_response(redact(json.loads(data), scrub_keys=True), rules)
+        return serialize_jsonrpc(payload).rstrip(b'\n')
 
 
 # ---------------------------------------------------------------------------

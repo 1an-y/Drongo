@@ -20,6 +20,10 @@ import urllib.parse
 from collections.abc import Mapping
 from typing import Any
 
+from drongo.config.redaction import RedactionRule
+from drongo.protocol import make_error_response
+from drongo.storage.redact import REDACTED, known_secret_values
+
 #: A shorter value would false-positive on ordinary text, so it is never scanned
 #: (the same threshold the storage redaction registry applies).
 MIN_SECRET_LENGTH = 4
@@ -89,3 +93,86 @@ def redact_secret_values(
         return item
 
     return walk(value), hits
+
+
+def add_custom_masks(value: Any, rules: tuple[RedactionRule, ...]) -> Any:
+    """Bound aggregate work and replace the entire value if the budget is exceeded."""
+    if not rules:
+        return value
+    nodes = 8192
+    remaining = 256 * 1024
+    fields: dict[str, str] = {}
+    patterns = []
+    for rule in rules:
+        for name in rule.fields:
+            fields.setdefault(name, rule.replacement)
+        if rule.pattern is not None:
+            patterns.append((rule.pattern, rule.replacement))
+
+    def walk(item: Any, depth: int) -> Any:
+        nonlocal nodes, remaining
+        nodes -= 1
+        if nodes < 0 or depth > 48:
+            raise ValueError('redaction traversal budget')
+        if isinstance(item, str):
+            if len(item) > 64 * 1024:
+                return REDACTED
+            for pattern, marker in patterns:
+                remaining -= len(item)
+                if remaining < 0:
+                    raise ValueError('redaction text budget')
+                item = pattern.sub(marker, item)
+                if len(item) > 64 * 1024:
+                    return REDACTED
+            return item
+        if isinstance(item, Mapping):
+            return {key: fields[key.casefold()] if key.casefold() in fields else walk(child, depth + 1)
+                    for key, child in item.items()}
+        if isinstance(item, (list, tuple)):
+            return [walk(child, depth + 1) for child in item]
+        return item
+
+    try:
+        return walk(value, 0)
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        return REDACTED
+
+
+def mask_response(payload: Mapping[str, Any], rules: tuple[RedactionRule, ...]) -> dict[str, Any]:
+    result = dict(payload)
+    values = {key: result[key] for key in ('result', 'params') if key in result}
+    error = result.get('error')
+    if isinstance(error, Mapping):
+        values['error'] = {key: value for key, value in error.items() if key != 'code'}
+    masked = add_custom_masks(values, rules)
+    if not isinstance(masked, dict):
+        if 'id' in result:
+            return make_error_response(result['id'], -32603, 'Response redaction budget exhausted')
+        return {**result, 'params': {'message': REDACTED}}
+    if isinstance(error, Mapping):
+        replacement = masked.pop('error')
+        if isinstance(replacement, dict):
+            result['error'] = {**error, **replacement}
+        else:
+            result['error'] = {'code': error['code'], 'message': REDACTED}
+    return {**result, **masked}
+
+
+# Keep the identifiers, status and metrics consumed by audit tail/stats stable.
+_AUDIT_FIELDS = frozenset({
+    'server', 'session', 'state', 'tool', 'method', 'code', 'exec_id', 'approval_id',
+    'lease_id', 'mode', 'profile', 'profile_source', 'reason_present', 'duration_ms',
+    'approval_wait_ms', 'redactions', 'total', 'pages', 'passes', 'tools', 'trigger',
+    'frozen', 'revoked_leases', 'unknown_executions',
+})
+
+
+def mask_audit_fields(fields: dict[str, Any], rules: tuple[RedactionRule, ...]) -> dict[str, Any]:
+    if not rules:
+        return fields
+    fixed = {key: value for key, value in fields.items() if key in _AUDIT_FIELDS}
+    extra = {key: value for key, value in fields.items() if key not in _AUDIT_FIELDS}
+    secrets = {str(index): value for index, value in enumerate(sorted(known_secret_values()))}
+    extra, _ = redact_secret_values(extra, secrets, redact_keys=True)
+    cleaned = add_custom_masks(extra, rules)
+    return {**fixed, **(cleaned if isinstance(cleaned, dict) else {'details': REDACTED})}
