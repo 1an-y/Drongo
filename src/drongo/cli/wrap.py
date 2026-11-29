@@ -48,6 +48,8 @@ from drongo.integrity import (
     host_platform_key,
     load_lock_if_present,
 )
+from drongo.protocol.errors import NetworkPolicyDenied
+from drongo.transport.bridge import GatewayFrameReader
 from drongo.process import spawn_server_stdio
 from drongo.runtime.egress import mask_audit_fields
 from drongo.runtime import (
@@ -232,6 +234,8 @@ async def _attach_daemon(
     pool_key = control["pool_key"]
 
     def on_control(control: dict) -> None:
+        if control.get("op") == "egress_denied":
+            raise NetworkPolicyDenied(dispatch_unknown=True)
         if control.get("op") == "pool_drift":
             session.apply_pool_drift(pool_key)
         if control.get("op") == "target_changed" and control.get("kind") in ("resource", "prompt"):
@@ -272,6 +276,12 @@ async def _run_live(
     secrets = daemon_link[2] if daemon_link is not None else resolve_server_secrets(server, env=env)
     session.set_secrets(secrets)
 
+    egress_denied = asyncio.Event()
+
+    def on_egress_denied() -> None:
+        egress_denied.set()
+        audit.record("NETWORK_EGRESS_DENIED", outcome="DENIED", server=server.name, code=-32003)
+
     remote: RemoteUpstream | None = None
     stderr_task: asyncio.Task[None] | None = None
     if daemon_link is not None:
@@ -288,7 +298,8 @@ async def _run_live(
         reclaim_upstream = reclaim_daemon_link
     elif server.is_remote:
         remote = RemoteUpstream(
-            build_remote_endpoint(server, env=env, cwd=cwd, resolved_secrets=secrets),
+            build_remote_endpoint(server, env=env, cwd=cwd, resolved_secrets=secrets,
+                                  egress_denied=on_egress_denied),
             stderr=sys.stderr,
         )
         await remote.connect()
@@ -298,7 +309,8 @@ async def _run_live(
     else:
         started = asyncio.get_running_loop().time()
         try:
-            managed = await spawn_server_stdio(server, secrets=secrets, host_env=env, cwd=cwd)
+            managed = await spawn_server_stdio(server, secrets=secrets, host_env=env, cwd=cwd,
+                                               egress_denied=on_egress_denied)
         except OSError as exc:
             raise ConfigError(
                 f"Cannot start upstream command '{server.command}' for server '{server.name}': {exc}"
@@ -313,6 +325,8 @@ async def _run_live(
                 await managed.terminate_process_group()
                 raise
         upstream_reader = StdioFrameReader(managed.stdout)
+        if server.egress is not None:
+            upstream_reader = GatewayFrameReader(upstream_reader, egress_denied)
         upstream_writer = StdioFrameWriter(managed.stdin)
         reclaim_upstream = managed.terminate_process_group
         stderr_task = asyncio.create_task(drain_stderr(

@@ -43,7 +43,8 @@ from drongo.protocol import (
     method_not_allowed_error,
     prune_initialize_result,
 )
-from drongo.protocol.errors import InvalidJsonRpcError, ProtocolError
+from drongo.protocol.errors import InvalidJsonRpcError, NetworkPolicyDenied, ProtocolError
+from drongo.storage import AuditSink
 from drongo.protocol.jsonrpc import JsonRpcMessage
 from drongo.transport import (
     RemoteEndpoint,
@@ -220,6 +221,7 @@ async def probe_server(
     env: Mapping[str, str] | None,
     cwd: Path | None = None,
     timeout_ms: int,
+    audit_path: Path | None = None,
 ) -> ProbeResult:
     """Start the upstream, negotiate the protocol, and collect every tools/list page.
 
@@ -227,11 +229,20 @@ async def probe_server(
     and shared by `initialize` and all tools/list pages. When it runs out the whole
     process group is reclaimed and ProcessTimeoutError (Exit Code 4) is raised.
     """
-    if server.is_remote:
-        return await _probe_remote_server(server, env=env, cwd=cwd, timeout_ms=timeout_ms)
     launch_server = (resolve_workspace_launch(server, cwd, env)
-                     if server.sandbox and (server.sandbox.resources or server.sandbox.seccomp) else server)
-    return await _probe_stdio_server(launch_server, env=env, cwd=cwd, timeout_ms=timeout_ms)
+                     if server.egress is not None or (server.sandbox and (server.sandbox.resources or server.sandbox.seccomp))
+                     else server)
+
+    def denied() -> None:
+        if audit_path is not None:
+            with AuditSink(audit_path) as audit:
+                audit.record("NETWORK_EGRESS_DENIED", outcome="DENIED", server=server.name, code=-32003)
+
+    if server.is_remote:
+        return await _probe_remote_server(launch_server, env=env, cwd=cwd,
+                                          timeout_ms=timeout_ms, egress_denied=denied)
+    return await _probe_stdio_server(launch_server, env=env, cwd=cwd,
+                                     timeout_ms=timeout_ms, egress_denied=denied)
 
 
 def build_remote_endpoint(
@@ -241,6 +252,7 @@ def build_remote_endpoint(
     cwd: Path | None = None,
     resolved_secrets: Mapping[str, str] | None = None,
     attach_oauth: bool = True,
+    egress_denied: Callable[[], None] | None = None,
 ) -> RemoteEndpoint:
     """Prepare the plain-value endpoint the remote transports consume.
 
@@ -273,6 +285,8 @@ def build_remote_endpoint(
         secrets=(resolve_server_secrets(server, env=env) if resolved_secrets is None else dict(resolved_secrets)),
         ca_bundle=ca_bundle,
         tls_spki_sha256=server.tls_spki_sha256,
+        egress_permits=server.egress.permits if server.egress is not None else None,
+        egress_denied=egress_denied,
     )
 
     if attach_oauth and server.oauth is not None and server.oauth.enabled:
@@ -288,6 +302,7 @@ async def _probe_remote_server(
     env: Mapping[str, str] | None,
     cwd: Path | None = None,
     timeout_ms: int,
+    egress_denied: Callable[[], None] | None = None,
 ) -> ProbeResult:
     """Probe a remote upstream over Streamable HTTP / legacy SSE (SPEC-v0.3 §2).
 
@@ -297,12 +312,12 @@ async def _probe_remote_server(
     """
     from drongo.transport import RemoteTransportError, RemoteUpstream
 
-    endpoint = build_remote_endpoint(server, env=env, cwd=cwd)
+    endpoint = build_remote_endpoint(server, env=env, cwd=cwd, egress_denied=egress_denied)
     upstream = RemoteUpstream(endpoint, stderr=sys.stderr)
     try:
         try:
             await upstream.connect()
-        except RemoteTransportError as exc:
+        except (RemoteTransportError, NetworkPolicyDenied) as exc:
             raise ProbeFailureError(
                 f"probe of server '{server.name}' failed: {exc}"
             ) from exc
@@ -370,6 +385,8 @@ async def _probe_remote_server(
                 pages=collection.pages,
                 server_info=_extract_server_info(init_result),
             )
+        except (RemoteTransportError, NetworkPolicyDenied) as exc:
+            raise ProbeFailureError(str(exc)) from exc
         finally:
             await session.close()
     finally:
@@ -391,12 +408,21 @@ async def _probe_stdio_server(
     env: Mapping[str, str] | None,
     cwd: Path | None = None,
     timeout_ms: int,
+    egress_denied: Callable[[], None] | None = None,
 ) -> ProbeResult:
     # Secrets resolve lazily, right before this server is launched (missing -> Exit Code 3).
     secrets = resolve_server_secrets(server, env=env)
 
+    denied = asyncio.Event()
+
+    def record_denial() -> None:
+        denied.set()
+        if egress_denied is not None:
+            egress_denied()
+
     try:
-        managed = await spawn_server_stdio(server, secrets=secrets, host_env=env, cwd=cwd)
+        managed = await spawn_server_stdio(server, secrets=secrets, host_env=env, cwd=cwd,
+                                           egress_denied=record_denial)
     except OSError as exc:
         raise ProbeFailureError(
             f"cannot start upstream command '{server.command}' for server '{server.name}': {exc}"
@@ -412,8 +438,13 @@ async def _probe_stdio_server(
                 managed.stderr, stderr=sys.stderr,
                 discard=server.sandbox is not None and server.sandbox.enabled,
             ))
+        reader = StdioFrameReader(managed.stdout)
+        if server.egress is not None:
+            from drongo.transport.bridge import GatewayFrameReader
+
+            reader = GatewayFrameReader(reader, denied)
         session = UpstreamProbe(
-            reader=StdioFrameReader(managed.stdout),
+            reader=reader,
             writer=StdioFrameWriter(managed.stdin),
             stderr=sys.stderr,
         )

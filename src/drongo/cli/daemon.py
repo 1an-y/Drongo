@@ -72,6 +72,8 @@ from drongo.protocol import (
     method_not_allowed_error,
     serialize_jsonrpc,
 )
+from drongo.protocol.errors import NetworkPolicyDenied
+from drongo.transport.bridge import GatewayFrameReader
 from drongo.protocol.policy_matrix import GOVERNED_METHODS, TARGET_CHANGED, TARGET_METHODS
 from drongo.runtime import RuntimeSession
 from drongo.runtime.pool import (
@@ -209,6 +211,12 @@ class _Attachment:
             pump.initialized = True
         try:
             await pump.entry.handle.frame_writer.write_message(outbound)
+        except NetworkPolicyDenied as exc:
+            if message.kind is MessageKind.REQUEST:
+                pump.pending.pop(entry.upstream_id, None)
+                self.registry.drop_client_request(entry.upstream_id)
+                self.lease.end_call()
+                self.response(make_error_response(message.id, DrongoErrorCode.POLICY_DENIED, str(exc)))
         except (ConnectionError, RemoteTransportError):
             pump.task.cancel()
             raise
@@ -243,6 +251,9 @@ class _InstancePump:
                 await self.entry.handle.frame_writer.write_message(
                     {**message.raw, "id": self.init_id}
                 )
+            except NetworkPolicyDenied:
+                self.broadcast_control({"op": "egress_denied"})
+                self.task.cancel()
             except (ConnectionError, RemoteTransportError):
                 self.task.cancel()
                 raise
@@ -307,6 +318,8 @@ class _InstancePump:
                 elif self.entry.identity.isolation == "per-session":
                     for attachment in self.attachments:
                         attachment.response(message.raw)
+        except NetworkPolicyDenied:
+            self.broadcast_control({"op": "egress_denied"})
         finally:
             for attachment in self.attachments:
                 attachment.writer.close()
@@ -698,14 +711,19 @@ class DaemonServer:
                 server = self.config.servers[entry.identity.server_name]
                 launch_server = resolve_workspace_launch(server, Path(binding[0]), self.env)
                 sandbox = launch_server.sandbox
-                if sandbox is not None:
-                    effective = compute_l1_launch_hash(launch_server) if sandbox.seccomp is not None else None
-                    if (effective == entry.identity.effective_launch_hash and
-                        tuple(sorted(sandbox.resources.items())) == entry.identity.sandbox_resources):
-                        return
+                effective = self._effective_launch_hash(launch_server)
+                resources = tuple(sorted(sandbox.resources.items())) if sandbox is not None else ()
+                if effective == entry.identity.effective_launch_hash and resources == entry.identity.sandbox_resources:
+                    return
         except (ConfigError, KeyError):
             pass
         self._fan_out_drift(entry)
+
+    @staticmethod
+    def _effective_launch_hash(server: ServerConfig) -> str | None:
+        if server.egress is not None or (server.sandbox and server.sandbox.seccomp is not None):
+            return compute_l1_launch_hash(server)
+        return None
 
     def _check_launch(self, server: ServerConfig, cwd: Path | None) -> None:
         lock = load_lock_if_present(self.drongo_home / "drongo.lock")
@@ -746,7 +764,7 @@ class DaemonServer:
             launch_server = resolve_workspace_launch(server, Path(workspace), self.env)
             sandboxed = server.sandbox is not None and server.sandbox.enabled
             binding = None
-            if sandboxed and server.isolation in {"per-session", "per-workspace"}:
+            if (sandboxed or server.egress is not None) and server.isolation in {"per-session", "per-workspace"}:
                 binding = self._workspace_binding(workspace)
             identity = PoolIdentity(
                 name,
@@ -760,8 +778,7 @@ class DaemonServer:
                 sandboxed=sandboxed,
                 sandbox_resources=(tuple(sorted(launch_server.sandbox.resources.items()))
                                    if sandboxed else ()),
-                effective_launch_hash=(compute_l1_launch_hash(launch_server)
-                                       if sandboxed and launch_server.sandbox.seccomp is not None else None),
+                effective_launch_hash=self._effective_launch_hash(launch_server),
             )
             cwd = self._launch_cwd(identity)
             try:
@@ -855,9 +872,16 @@ class DaemonServer:
             lease.release()
 
     async def _spawn_instance(self, server: ServerConfig, values, cwd: Path | None):
+        denied = asyncio.Event()
+
+        def on_egress_denied() -> None:
+            denied.set()
+            if self._audit is not None:
+                self._audit.record("NETWORK_EGRESS_DENIED", outcome="DENIED", server=server.name, code=-32003)
+
         if server.is_remote:
             endpoint = build_remote_endpoint(
-                server, env=self.env, cwd=cwd, resolved_secrets=values
+                server, env=self.env, cwd=cwd, resolved_secrets=values, egress_denied=on_egress_denied
             )
             upstream = RemoteUpstream(endpoint, stderr=self._stderr)
             try:
@@ -868,7 +892,8 @@ class DaemonServer:
             return upstream, upstream.aclose
 
         started = asyncio.get_running_loop().time()
-        managed = await spawn_server_stdio(server, secrets=values, host_env=self.env, cwd=cwd)
+        managed = await spawn_server_stdio(server, secrets=values, host_env=self.env, cwd=cwd,
+                                           egress_denied=on_egress_denied)
         if self._audit is not None and server.sandbox is not None and server.sandbox.enabled:
             try:
                 self._audit.record(
@@ -892,9 +917,10 @@ class DaemonServer:
                 stderr_task.cancel()
                 await asyncio.gather(stderr_task, return_exceptions=True)
 
-        return _StdioHandle(
-            StdioFrameReader(managed.stdout), StdioFrameWriter(managed.stdin)
-        ), close
+        reader = StdioFrameReader(managed.stdout)
+        if server.egress is not None:
+            reader = GatewayFrameReader(reader, denied)
+        return _StdioHandle(reader, StdioFrameWriter(managed.stdin)), close
 
     def _fan_out_drift(self, entry: PoolEntry) -> None:
         pump = self.pumps.get(entry.pool_key)

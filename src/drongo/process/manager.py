@@ -11,7 +11,7 @@ import signal
 import socket
 import sys
 import time
-from collections.abc import Awaitable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from urllib.parse import quote, quote_plus
 
@@ -23,7 +23,7 @@ from drongo.config import (
 )
 from drongo.process.env import build_clean_env, build_server_env
 from drongo.process.linux_limits import BOOTSTRAP, PidCgroup, check_rlimits
-from drongo.sandbox import prepare_sandbox
+from drongo.sandbox import EgressGateway, PROXY_URL, prepare_sandbox, receive_listener
 
 SUBPROCESS_STREAM_LIMIT = 16 * 1024 * 1024 + 1024
 DEFAULT_TERM_GRACE_SECONDS = 1.0
@@ -68,6 +68,7 @@ class ManagedProcess:
         self._owner_fd: int | None = None
         self._termination: asyncio.Task[int | None] | None = None
         self._cgroup: PidCgroup | None = None
+        self._gateway: EgressGateway | None = None
 
     @property
     def stdin(self) -> asyncio.StreamWriter | None:
@@ -105,6 +106,8 @@ class ManagedProcess:
 
     async def _terminate(self, grace_period_s: float) -> int | None:
         """Two-stage reclamation of the upstream's process group."""
+        if self._gateway is not None:
+            await self._gateway.close()
         if self._owner_fd is not None:
             # The Seatbelt owner has a separate group and reaps the sandbox wrapper.
             self._close_owner_pipe()
@@ -191,6 +194,7 @@ async def spawn_server_stdio(
     host_env: Mapping[str, str] | None,
     cwd: Path | None,
     secrets: Mapping[str, str],
+    egress_denied: Callable[[], None] | None = None,
 ) -> ManagedProcess:
     """Apply the server's stdio launch contract before creating a subprocess."""
     context = build_placeholder_context(cwd=cwd, env=host_env)
@@ -200,8 +204,14 @@ async def spawn_server_stdio(
     if policy is None or not policy.enabled:
         return await _spawn((command, *args), launch_env, cwd, SUBPROCESS_STREAM_LIMIT)
 
-    if policy.seccomp is None:
+    if policy.seccomp is None and policy.egress_allowlist is None:
         return await _spawn_sandboxed(server, command, args, context, launch_env, cwd, host_env)
+    if policy.egress_allowlist is not None:
+        for name in tuple(launch_env):
+            if name.lower().endswith('_proxy'):
+                del launch_env[name]
+        for name in ('https_proxy', 'HTTPS_PROXY', 'http_proxy', 'HTTP_PROXY'):
+            launch_env[name] = PROXY_URL
     receiver, sender = socket.socketpair()
     with receiver, sender:
         receiver.setblocking(False)
@@ -210,12 +220,15 @@ async def spawn_server_stdio(
         sender.close()
         try:
             async with asyncio.timeout(5):
-                if await asyncio.get_running_loop().sock_recv(receiver, 1) != b"1":
+                if policy.egress_allowlist is not None:
+                    child._gateway = EgressGateway(policy.egress_allowlist.permits, egress_denied)
+                    await child._gateway.start(await receive_listener(receiver))
+                elif await asyncio.get_running_loop().sock_recv(receiver, 1) != b"1":
                     raise ConfigError("Linux sandbox failed before Seccomp readiness.")
         except BaseException as exc:
             await child.terminate_process_group()
             if isinstance(exc, (OSError, TimeoutError)):
-                raise ConfigError("Linux sandbox failed before Seccomp readiness.") from exc
+                raise ConfigError("Linux sandbox failed before Seccomp or egress readiness.") from exc
             raise
         return child
 

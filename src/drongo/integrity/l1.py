@@ -105,6 +105,8 @@ def build_l1_launch_payload(server: ServerConfig) -> dict[str, Any]:
                 "profile": sandbox.seccomp.profile,
                 "deny_syscalls": list(sandbox.seccomp.deny_syscalls),
             }
+        if sandbox.egress_allowlist is not None:
+            payload["sandbox"]["egress_allowlist"] = list(sandbox.egress_allowlist.entries)
     return payload
 
 
@@ -128,6 +130,8 @@ def build_remote_l1_launch_payload(server: ServerConfig) -> dict[str, Any]:
         "tls": tls_payload,
         "protocol_versions": list(SUPPORTED_PROTOCOL_VERSIONS),
     }
+    if server.egress_allowlist is not None:
+        payload["egress_allowlist"] = list(server.egress_allowlist.entries)
     if server.oauth is not None:
         payload["oauth"] = asdict(server.oauth)
         payload["oauth"]["scopes"] = list(server.oauth.scopes)

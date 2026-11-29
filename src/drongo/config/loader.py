@@ -44,6 +44,7 @@ from drongo.policy import validate_pattern
 from drongo.policy.parameters import ParamRule, normalize_host
 from drongo.policy.targets import TargetRule
 from drongo.policy.seccomp import SeccompPolicy
+from drongo.policy.network import EgressAllowlist
 
 SUPPORTED_SCHEMA_VERSION = "0.1"
 SUPPORTED_LIST_CHANGED_MODES = frozenset({"strict", "reverify"})
@@ -426,7 +427,7 @@ def _parse_integrity(raw_integrity: Any, *, server_name: str) -> IntegrityConfig
 _HEADER_TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 
 _STDIO_ONLY_FIELDS = frozenset({"command", "args", "env_allowlist", "env", "sandbox"})
-_REMOTE_ONLY_FIELDS = frozenset({"url", "headers", "tls_spki_sha256", "ca_bundle", "allow_insecure_http", "oauth"})
+_REMOTE_ONLY_FIELDS = frozenset({"url", "headers", "tls_spki_sha256", "ca_bundle", "allow_insecure_http", "oauth", "egress_allowlist"})
 
 
 def _validate_remote_url(name: str, raw_url: str, *, allow_insecure_http: bool) -> None:
@@ -500,11 +501,19 @@ def _parse_seccomp(raw: Any, *, field: str) -> SeccompPolicy:
     return policy
 
 
+def _parse_egress(raw: Any, *, field: str) -> EgressAllowlist:
+    entries = _require_str_list(raw, field_name=field)
+    try:
+        return EgressAllowlist.parse(entries)
+    except ValueError as exc:
+        raise ConfigError(f"Field '{field}': {exc}") from exc
+
+
 def _parse_sandbox(raw: Any, *, field: str, isolation: str) -> SandboxConfig:
     path_fields = ("ro_paths", "rw_paths", "deny_paths")
     sandbox = _require_mapping(raw, field_name=field)
     _reject_unknown_keys(
-        sandbox, frozenset((*path_fields, "enabled", "network", "env_passthrough", "resources", "seccomp")),
+        sandbox, frozenset((*path_fields, "enabled", "network", "env_passthrough", "resources", "seccomp", "egress_allowlist")),
         field_name=field,
     )
     enabled = _require_bool(sandbox.get("enabled", False), field_name=f"{field}.enabled")
@@ -522,6 +531,12 @@ def _parse_sandbox(raw: Any, *, field: str, isolation: str) -> SandboxConfig:
         if not enabled:
             raise ConfigError(f"Field '{field}.seccomp' requires an enabled sandbox.")
         seccomp = _parse_seccomp(sandbox["seccomp"], field=f"{field}.seccomp")
+
+    egress = None
+    if "egress_allowlist" in sandbox:
+        if not enabled or network != "outbound" or sys.platform != "linux":
+            raise ConfigError(f"Field '{field}.egress_allowlist' requires an enabled outbound Linux sandbox.")
+        egress = _parse_egress(sandbox["egress_allowlist"], field=f"{field}.egress_allowlist")
 
     paths: dict[str, tuple[str, ...]] = {}
     for key in path_fields:
@@ -561,6 +576,7 @@ def _parse_sandbox(raw: Any, *, field: str, isolation: str) -> SandboxConfig:
         env_passthrough=env_passthrough,
         resources=resources,
         seccomp=seccomp,
+        egress_allowlist=egress,
     )
 
 
@@ -662,6 +678,7 @@ def _parse_server(name: str, raw_server: Any) -> ServerConfig:
             "allow_insecure_http",
             "sandbox",
             "oauth",
+            "egress_allowlist",
             "redaction",
         }
     )
@@ -828,6 +845,8 @@ def _parse_server(name: str, raw_server: Any) -> ServerConfig:
         allow_insecure_http=allow_insecure_http,
         sandbox=sandbox,
         oauth=oauth,
+        egress_allowlist=(_parse_egress(smap["egress_allowlist"], field=f"{field}.egress_allowlist")
+                          if "egress_allowlist" in smap else None),
         redaction=_parse_redaction(smap.get("redaction", {}), field=f"{field}.redaction"),
     )
 
@@ -1184,7 +1203,7 @@ def load_workspace_config(path: Path) -> WorkspaceConfig:
         )
 
     allowed = frozenset({
-        "schema_version", "profile", "extra_deny", "extra_require_approval", "extra_param_rules", "extra_resource_rules", "extra_prompt_rules", "extra_sandbox_resources", "extra_sandbox_seccomp",
+        "schema_version", "profile", "extra_deny", "extra_require_approval", "extra_param_rules", "extra_resource_rules", "extra_prompt_rules", "extra_sandbox_resources", "extra_sandbox_seccomp", "extra_egress_allowlist",
     })
     _reject_unknown_keys(root, allowed, field_name=str(path))
     _require_keys(root, frozenset({"schema_version"}), field_name=str(path))
@@ -1212,6 +1231,12 @@ def load_workspace_config(path: Path) -> WorkspaceConfig:
         ),
         extra_resource_rules=_parse_target_rules(root.get("extra_resource_rules", []), field="extra_resource_rules", resource=True, tightening=True),
         extra_prompt_rules=_parse_target_rules(root.get("extra_prompt_rules", []), field="extra_prompt_rules", resource=False, tightening=True),
+        extra_egress_allowlist={
+            name: _parse_egress(entries, field=f"extra_egress_allowlist.{name}")
+            for name, entries in _require_mapping(
+                root.get("extra_egress_allowlist", {}), field_name="extra_egress_allowlist"
+            ).items()
+        },
         extra_sandbox_seccomp={
             name: _parse_seccomp(policy, field=f"extra_sandbox_seccomp.{name}")
             for name, policy in _require_mapping(

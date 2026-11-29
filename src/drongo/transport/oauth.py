@@ -14,7 +14,8 @@ from urllib.parse import quote_plus, urlencode, urlsplit
 
 import httpx
 
-from drongo.transport.remote_http import RemoteEndpoint, build_ssl_context, preflight_tls_pin
+from drongo.transport.remote_http import RemoteEndpoint, build_ssl_context, egress_transport, preflight_tls_pin
+from drongo.protocol.errors import NetworkPolicyDenied
 
 
 class OAuthError(Exception):
@@ -52,7 +53,8 @@ class AuthorizationServer:
             if self.tls.tls_spki_sha256 and _origin(url) == _origin(self.tls.url):
                 await preflight_tls_pin(self.tls)
             async with asyncio.timeout(10):
-                async with httpx.AsyncClient(verify=build_ssl_context(ca_bundle=self.tls.ca_bundle),
+                context = build_ssl_context(ca_bundle=self.tls.ca_bundle)
+                async with httpx.AsyncClient(verify=context, transport=egress_transport(self.tls, context),
                                              follow_redirects=False, trust_env=False) as client:
                     async with client.stream("GET" if post is None else "POST", url, data=post, auth=auth,
                                              headers={"Accept": "application/json"}) as response:
@@ -64,7 +66,7 @@ class AuthorizationServer:
                             if len(body) > 64 * 1024:
                                 raise OAuthError("OAuth response exceeds its size limit.")
                         return mapper(response.status_code, bytes(body))
-        except OAuthError:
+        except (OAuthError, NetworkPolicyDenied):
             raise
         except Exception:
             raise OAuthError("OAuth HTTPS request failed.") from None

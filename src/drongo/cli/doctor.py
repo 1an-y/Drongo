@@ -27,7 +27,10 @@ async def check_sandboxes(config: DrongoConfig, *, optional: bool = False) -> bo
         return True
     required = config.defaults.require_sandbox
     print(f"Sandbox platform: {sys.platform}; require_sandbox: {str(required).lower()}")
-    networks = {policy.network for _, _, policy in enabled} or {"none"}
+    def network_mode(policy):
+        return "none" if policy.egress_allowlist is not None else policy.network
+
+    networks = {network_mode(policy) for _, _, policy in enabled} or {"none"}
     checks = {}
     for network in sorted(networks):
         try:
@@ -40,12 +43,12 @@ async def check_sandboxes(config: DrongoConfig, *, optional: bool = False) -> bo
             print(f"  {network}: READY - {backend}")
     services_ok = True
     for name, isolation, policy in enabled:
-        result = "READY" if checks[policy.network] else "UNAVAILABLE"
+        result = "READY" if checks[network_mode(policy)] else "UNAVAILABLE"
         if result == "UNAVAILABLE" and policy.seccomp is not None:
             result = "UNAVAILABLE - Seccomp requires a working bubblewrap backend"
         if result == "READY" and policy.seccomp is not None:
             try:
-                await probe_sandbox(policy.network, seccomp=policy.seccomp)
+                await probe_sandbox(network_mode(policy), seccomp=policy.seccomp)
             except ConfigError as exc:
                 services_ok = False
                 result = f"UNAVAILABLE - Seccomp: {exc}"

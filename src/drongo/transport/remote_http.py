@@ -41,8 +41,12 @@ from drongo.protocol import (
     parse_jsonrpc_bytes,
     is_supported_protocol_version,
     serialize_jsonrpc,
+    DrongoErrorCode,
+    make_error_response,
 )
 from drongo.transport.stdio import write_diagnostic
+from drongo.protocol.errors import NetworkPolicyDenied
+from drongo.transport.network import PinnedDestinationTransport, resolve_destination
 
 _SSE_EVENT_ENDPOINT = "endpoint"
 _SSE_EVENT_MESSAGE = "message"
@@ -71,7 +75,31 @@ class RemoteEndpoint:
     tls_spki_sha256: str | None = None
     connect_timeout_s: float = 10.0
     oauth_access: Callable[[str | None], Awaitable[str]] | None = field(default=None, repr=False)
+    egress_permits: Callable[[str, tuple[str, ...]], bool] | None = field(default=None, repr=False)
+    egress_denied: Callable[[], None] | None = field(default=None, repr=False)
     oauth_redact: Callable[[Any], Any] | None = field(default=None, repr=False)
+
+
+def egress_transport(endpoint: RemoteEndpoint, context: ssl.SSLContext):
+    if endpoint.egress_permits is None:
+        return None
+
+    def check_peer(url, ssl_object):
+        def origin(value):
+            parts = urlsplit(value)
+            return parts.scheme, parts.hostname, parts.port or 443
+
+        if origin(url) != origin(endpoint.url):
+            return  # OAuth on a separate issuer keeps ordinary CA verification.
+        cert = ssl_object.getpeercert(binary_form=True) if ssl_object is not None else None
+        if not cert:
+            raise RemoteTransportError("TLS handshake returned no peer certificate")
+        verify_spki_pin(cert, endpoint.tls_spki_sha256)
+
+    return PinnedDestinationTransport(endpoint.egress_permits, endpoint.connect_timeout_s,
+                                      check_peer if endpoint.tls_spki_sha256 else None,
+                                      verify=context, trust_env=False,
+                                      limits=httpx.Limits(max_keepalive_connections=0))
 
 
 # --------------------------------------------------------------------- TLS pinning
@@ -168,9 +196,12 @@ async def preflight_tls_pin(endpoint: RemoteEndpoint) -> None:
     if not host:
         raise RemoteTransportError(f"endpoint URL has no host: '{_safe_url(endpoint.url)}'")
     context = build_ssl_context(ca_bundle=endpoint.ca_bundle)
+    address = host
+    if endpoint.egress_permits is not None:
+        host, port, address = await resolve_destination(endpoint.url, endpoint.egress_permits, endpoint.connect_timeout_s)
     try:
         reader, writer = await asyncio.open_connection(
-            host, port, ssl=context, server_hostname=host
+            address, port, ssl=context, server_hostname=host
         )
     except (OSError, ssl.SSLError) as exc:
         raise RemoteTransportError(f"TLS preflight handshake failed: {exc}") from exc
@@ -199,13 +230,15 @@ def _safe_url(url: str) -> str:
 class RemoteFrameReader:
     """Queue-backed reader with the `StdioFrameReader.read_message()` surface."""
 
-    def __init__(self, queue: "asyncio.Queue[bytes | None]") -> None:
+    def __init__(self, queue: "asyncio.Queue[bytes | NetworkPolicyDenied | None]") -> None:
         self._queue = queue
 
     async def read_message(self) -> JsonRpcMessage | None:
         raw = await self._queue.get()
         if raw is None:
             return None
+        if isinstance(raw, NetworkPolicyDenied):
+            raise raw
         message = parse_jsonrpc_bytes(raw)
         check_message_frame_size(len(raw), message)
         return message
@@ -272,7 +305,7 @@ class RemoteUpstream:
         # POST connection closing (normal server behavior) can never invalidate the
         # pooled connection the channel rides on.
         self._sse_client: httpx.AsyncClient | None = None
-        self._incoming: "asyncio.Queue[bytes | None]" = asyncio.Queue()
+        self._incoming: "asyncio.Queue[bytes | NetworkPolicyDenied | None]" = asyncio.Queue()
         self._outgoing: "asyncio.Queue[bytes]" = asyncio.Queue(maxsize=256)
         self._post_url: str | None = None
         self._session_id: str | None = None
@@ -291,29 +324,25 @@ class RemoteUpstream:
     async def connect(self) -> None:
         if self._client is not None:
             return
-        if self._endpoint.tls_spki_sha256 is not None:
+        if self._endpoint.tls_spki_sha256 is not None and self._endpoint.egress_permits is None:
             if urlsplit(self._endpoint.url).scheme != "https":
                 raise RemoteTransportError(
                     "tls_spki_sha256 pinning requires an https endpoint"
                 )
             await preflight_tls_pin(self._endpoint)
         context = build_ssl_context(ca_bundle=self._endpoint.ca_bundle)
-        self._client = httpx.AsyncClient(
-            follow_redirects=False,
-            trust_env=self._endpoint.oauth_access is None,
-            verify=context,
-            timeout=httpx.Timeout(connect=self._endpoint.connect_timeout_s, read=None, write=30.0, pool=10.0),
-            headers={name: value for name, value in self._endpoint.headers.items()},
-        )
-        self._sse_client = httpx.AsyncClient(
-            follow_redirects=False,
-            trust_env=self._endpoint.oauth_access is None,
-            verify=context,
-            timeout=httpx.Timeout(
-                connect=self._endpoint.connect_timeout_s, read=None, write=30.0, pool=10.0
-            ),
-            headers={name: value for name, value in self._endpoint.headers.items()},
-        )
+        def client() -> httpx.AsyncClient:
+            return httpx.AsyncClient(
+                follow_redirects=False,
+                trust_env=self._endpoint.oauth_access is None and self._endpoint.egress_permits is None,
+                verify=context,
+                transport=egress_transport(self._endpoint, context),
+                timeout=httpx.Timeout(connect=self._endpoint.connect_timeout_s, read=None, write=30.0, pool=10.0),
+                headers=self._endpoint.headers,
+            )
+
+        self._client = client()
+        self._sse_client = client()
         if self._endpoint.transport == "sse":
             self._start_sse_channel(self._endpoint.url, discover_endpoint=True)
         else:
@@ -357,6 +386,8 @@ class RemoteUpstream:
         return self._failure
 
     async def _submit(self, raw: bytes) -> None:
+        if isinstance(self._failure, NetworkPolicyDenied):
+            raise self._failure
         if self._failure is not None:
             raise RemoteTransportError(f"remote connection already failed: {self._failure}")
         if self._closed:
@@ -376,6 +407,8 @@ class RemoteUpstream:
             finally:
                 if not waiter.done():
                     waiter.cancel()
+            if isinstance(self._failure, NetworkPolicyDenied):
+                raise self._failure
             if self._failure is not None:
                 raise RemoteTransportError(
                     f"remote connection already failed: {self._failure}"
@@ -394,9 +427,12 @@ class RemoteUpstream:
     def _fail(self, exc: Exception) -> None:
         if self._failure is None:
             redactor = self._endpoint.oauth_redact
-            self._failure = RemoteTransportError(redactor(str(exc))) if redactor is not None else exc
+            self._failure = (RemoteTransportError(redactor(str(exc)))
+                             if redactor is not None and not isinstance(exc, NetworkPolicyDenied) else exc)
         # Release legacy-SSE senders waiting for endpoint discovery: they re-check
         # the failure and refuse.
+        if isinstance(exc, NetworkPolicyDenied):
+            self._incoming.put_nowait(exc)
         self._endpoint_ready.set()
         self._push_eof()
 
@@ -406,11 +442,25 @@ class RemoteUpstream:
         try:
             while True:
                 raw = await self._outgoing.get()
-                await self._post_once(raw)
+                try:
+                    await self._post_once(raw)
+                except NetworkPolicyDenied as exc:
+                    self._audit_egress_denied()
+                    if exc.dispatch_unknown:
+                        raise
+                    identity = _request_identity(raw)
+                    if identity is not None:
+                        self._push_frame_bytes(serialize_jsonrpc(make_error_response(
+                            identity[1], DrongoErrorCode.POLICY_DENIED, str(exc),
+                        )))
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             self._fail(exc)
+
+    def _audit_egress_denied(self) -> None:
+        if self._endpoint.egress_denied is not None:
+            self._endpoint.egress_denied()
 
     def _request_headers(self, *, for_sse: bool) -> dict[str, str]:
         headers: dict[str, str] = {
@@ -428,6 +478,8 @@ class RemoteUpstream:
         try:
             assert self._endpoint.oauth_access is not None
             return await self._endpoint.oauth_access(rejected)
+        except NetworkPolicyDenied:
+            raise
         except Exception:
             raise RemoteTransportError("OAuth authentication failed. Check drongo auth status.") from None
 
@@ -463,6 +515,7 @@ class RemoteUpstream:
                     self._client, "POST", self._post_url, content=raw,
                     headers=self._request_headers(for_sse=False), retry_safe=_is_safe_auth_retry(raw),
                 ) as response:
+                    await self._check_redirect(response)
                     self._reject_response_status(response, context="POST")
                     self._capture_session_id(response.headers)
                     content_type = response.headers.get("content-type", "")
@@ -477,15 +530,29 @@ class RemoteUpstream:
                 if not streaming:
                     raise RemoteTransportError("Remote POST connection interrupted.") from None
             if streaming and cursor.expected is not None and not cursor.complete:
-                await self._resume_stream(cursor)
+                try:
+                    await self._resume_stream(cursor)
+                except NetworkPolicyDenied:
+                    raise NetworkPolicyDenied(dispatch_unknown=True) from None
         finally:
-            if is_initialize and not self._get_channel_started and not self._closed and not asyncio.current_task().cancelling():
+            if (is_initialize and self._protocol_version is not None and not self._get_channel_started
+                and not self._closed and not asyncio.current_task().cancelling()):
                 self._start_get_channel_tolerant()
 
     def _capture_session_id(self, headers: httpx.Headers) -> None:
         session_id = headers.get("mcp-session-id")
         if session_id:
             self._session_id = session_id
+
+    async def _check_redirect(self, response: httpx.Response) -> None:
+        if self._endpoint.egress_permits is not None and 300 <= response.status_code < 400:
+            try:
+                if not response.headers.get("location"):
+                    raise ValueError
+                await resolve_destination(urljoin(str(response.request.url), response.headers["location"]),
+                                          self._endpoint.egress_permits, self._endpoint.connect_timeout_s)
+            except (NetworkPolicyDenied, ValueError):
+                raise NetworkPolicyDenied(dispatch_unknown=True) from None
 
     def _reject_response_status(self, response: httpx.Response, *, context: str) -> None:
         status = response.status_code
@@ -561,6 +628,7 @@ class RemoteUpstream:
                 ) as response:
                     if response.status_code == 405:
                         return
+                    await self._check_redirect(response)
                     self._check_sse_response(response, context="GET channel")
                     await self._consume_sse(response.aiter_lines(), discover=False, cursor=cursor)
             except httpx.TransportError:
@@ -569,6 +637,8 @@ class RemoteUpstream:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if isinstance(exc, NetworkPolicyDenied):
+                self._audit_egress_denied()
             self._fail(exc)
 
     def _check_sse_response(self, response, *, context: str) -> None:
@@ -587,6 +657,7 @@ class RemoteUpstream:
             try:
                 async with self._stream(self._sse_client, "GET", self._endpoint.url,
                                         headers=headers, retry_safe=True) as response:
+                    await self._check_redirect(response)
                     self._check_sse_response(response, context="SSE replay")
                     session = response.headers.get("mcp-session-id")
                     if session is not None and session != self._session_id:
@@ -604,6 +675,7 @@ class RemoteUpstream:
             async with self._stream(
                 self._sse_client, "GET", url, headers=self._request_headers(for_sse=True), retry_safe=True,
             ) as response:
+                await self._check_redirect(response)
                 self._reject_response_status(response, context="SSE channel")
                 content_type = response.headers.get("content-type", "")
                 if "text/event-stream" not in content_type:
@@ -614,6 +686,8 @@ class RemoteUpstream:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if isinstance(exc, NetworkPolicyDenied):
+                self._audit_egress_denied()
             self._fail(exc)
 
     async def _consume_sse(self, lines: Any, *, discover: bool, cursor: _SSECursor | None = None,
@@ -677,6 +751,12 @@ class RemoteUpstream:
                 raise RemoteTransportError(
                     "unexpected 'endpoint' event outside legacy SSE discovery"
                 )
+            if self._endpoint.egress_permits is not None:
+                try:
+                    await resolve_destination(urljoin(self._endpoint.url, data.strip()),
+                                              self._endpoint.egress_permits, self._endpoint.connect_timeout_s)
+                except ValueError:
+                    raise NetworkPolicyDenied() from None
             self._set_post_url_from_endpoint(data)
             return
         if event not in (_SSE_EVENT_MESSAGE, None):

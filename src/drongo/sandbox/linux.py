@@ -16,6 +16,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from drongo.config import ConfigError, SandboxConfig, SeccompPolicy, expand_placeholders
+from drongo.sandbox.network import LISTENER_BOOTSTRAP
 from drongo.sandbox.paths import runtime_paths
 
 BWRAP = Path("/usr/bin/bwrap")
@@ -58,7 +59,7 @@ os.execv(sys.argv[2], sys.argv[2:])
 
 
 @contextmanager
-def _socket_filter(network: str, seccomp: SeccompPolicy | None = None) -> Iterator[int]:
+def _socket_filter(network: str, seccomp: SeccompPolicy | None = None, *, gateway: bool = False) -> Iterator[int]:
     """Keep filesystem UNIX sockets from bridging the host network namespace."""
     abi = _NATIVE_SYSCALLS.get(platform.machine())
     if abi is None:
@@ -86,6 +87,8 @@ def _socket_filter(network: str, seccomp: SeccompPolicy | None = None) -> Iterat
         if network == "outbound"
         else ()
     )
+    # The gateway's fresh network namespace needs only IPv4/IPv6 sockets.
+    socket_rules = ((equal, 7, 0, 2), (equal, 6, 7, 10)) if gateway else ((equal, 7, 6, 1),)
     instructions = (
         (load, 0, 0, 4),  # seccomp_data.arch
         (equal, 1, 0, audit_arch),
@@ -93,11 +96,11 @@ def _socket_filter(network: str, seccomp: SeccompPolicy | None = None) -> Iterat
         (load, 0, 0, 0),  # seccomp_data.nr
         *syscall_denials,
         *reject_listeners,
-        (at_least, 11, 0, 1 << 30),  # Reject x32 syscall numbers.
-        (equal, 10, 0, 425),  # io_uring_setup can submit socket operations.
-        (equal, 0, 2, socket_syscall),
+        (at_least, 10 + len(socket_rules), 0, 1 << 30),  # Reject x32 syscall numbers.
+        (equal, 9 + len(socket_rules), 0, 425),  # io_uring can submit socket operations.
+        (equal, 0, 1 + len(socket_rules), socket_syscall),
         (load, 0, 0, 16),  # Low word of args[0] (socket domain).
-        (equal, 7, 6, 1),  # Reject AF_UNIX sockets.
+        *socket_rules,
         (equal, 0, 5, socketpair_syscall),
         (load, 0, 0, 16),
         (equal, 0, 4, 1),  # AF_UNIX.
@@ -399,8 +402,12 @@ def compile_bwrap(
         _check_mount_tree({source for source, _ in mounts.values()}, system_roots)
 
         with ExitStack() as stack:
-            argv = list(_namespace_args(policy.network))
-            filter_fd = stack.enter_context(_socket_filter(policy.network, policy.seccomp))
+            gateway = policy.egress_allowlist is not None
+            network = "none" if gateway else policy.network
+            argv = list(_namespace_args(network))
+            filter_fd = stack.enter_context(
+                _socket_filter(network, policy.seccomp, gateway=True) if gateway else _socket_filter(network, policy.seccomp)
+            )
             argv.extend(("--seccomp", str(filter_fd)))
             fds = [filter_fd]
             for target in sorted(mounts, key=lambda path: (len(path.parts), path)):
@@ -467,6 +474,8 @@ def compile_bwrap(
                     )
                 ):
                     argv.extend(("--symlink", str(source), str(destination)))
+            if gateway and bootstrap is None:
+                raise ConfigError("Sandbox egress requires a gateway readiness descriptor.")
             prefix = ()
             if bootstrap is not None:
                 if not any(bootstrap.is_relative_to(target) for target in mounts) or any(
@@ -474,7 +483,10 @@ def compile_bwrap(
                 ):
                     raise ConfigError("Sandbox protected paths block the Seccomp readiness helper.")
                 fds.append(ready_fd)
-                prefix = (str(bootstrap), "-I", "-S", "-c", _SECCOMP_READY, str(ready_fd))
+                script = (_SECCOMP_READY if not gateway else
+                          'import os, sys\nready_fd = int(sys.argv[1])\n' + LISTENER_BOOTSTRAP +
+                          '\nos.execv(sys.argv[2], sys.argv[2:])\n')
+                prefix = (str(bootstrap), "-I", "-S", "-c", script, str(ready_fd))
             yield (
                 (
                     backend,

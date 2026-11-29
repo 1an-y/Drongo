@@ -33,6 +33,14 @@ class ProtocolError(Exception):
     """Base exception for protocol validation and framing failures."""
 
 
+class NetworkPolicyDenied(ProtocolError):
+    """A destination was refused before opening a connection."""
+
+    def __init__(self, *, dispatch_unknown: bool = False) -> None:
+        super().__init__("Outbound network policy denied the connection.")
+        self.dispatch_unknown = dispatch_unknown
+
+
 class InvalidJsonRpcError(ProtocolError):
     """Raised when an incoming frame is not valid JSON-RPC 2.0."""
 

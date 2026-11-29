@@ -8,6 +8,7 @@ from sys import platform
 
 from drongo.config import ConfigError, SandboxConfig, SeccompPolicy
 from drongo.sandbox.linux import compile_bwrap, probe_bwrap
+from drongo.sandbox.network import EgressGateway, PROXY_URL, receive_listener
 from drongo.sandbox.macos import SEATBELT_READY, probe_seatbelt, seatbelt_launch
 
 __all__ = ["compile_bwrap", "prepare_sandbox", "probe_bwrap"]
@@ -35,7 +36,7 @@ async def prepare_sandbox(
     ready_fd: int | None = None,
 ) -> AsyncIterator[SandboxLaunch]:
     if platform == "linux":
-        backend = await probe_bwrap(policy.network, policy.seccomp)
+        backend = await probe_bwrap("none" if policy.egress_allowlist is not None else policy.network, policy.seccomp)
         with compile_bwrap(
             backend,
             policy,

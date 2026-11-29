@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from urllib.parse import parse_qs, urlsplit
 
+from drongo.protocol.errors import NetworkPolicyDenied
 from drongo.config import ConfigError, load_config, resolve_drongo_state_dir
 from drongo.runtime.egress import redact_secret_values
 from drongo.storage.oauth import CredentialStoreError, OAuthTokenStore
@@ -191,6 +192,6 @@ async def run_auth(*, drongo_home, env, cwd, action, name, manual=False) -> int:
                 else:
                     status = "authorized" if record["expires_at"] > time.time() else "expired"
                 print(f"[{server.name}] {status}")
-        except (OAuthError, CredentialStoreError) as exc:
+        except (OAuthError, CredentialStoreError, NetworkPolicyDenied) as exc:
             raise ConfigError(str(exc)) from None
     return 0

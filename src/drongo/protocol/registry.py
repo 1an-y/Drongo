@@ -183,6 +183,12 @@ class RequestRegistry:
             self._upstream_by_client_key.pop((type(entry.client_id), entry.client_id), None)
         return entry
 
+    def drain_client_requests(self) -> tuple[ClientRequestEntry, ...]:
+        entries = tuple(self._client_by_upstream.values())
+        self._client_by_upstream.clear()
+        self._upstream_by_client_key.clear()
+        return entries
+
     def drop_internal_request(self, upstream_id: int) -> InternalRequestEntry | None:
         return self._internal_by_upstream.pop(upstream_id, None)
 

@@ -12,6 +12,7 @@ from drongo.policy import EffectivePolicy, ProfilePolicy
 from drongo.policy.parameters import ParamRule
 from drongo.policy.targets import TargetRule
 from drongo.policy.seccomp import SeccompPolicy
+from drongo.policy.network import EgressAllowlist
 
 #: Remote upstream transports (SPEC-v0.3 §2.1). stdio remains the default.
 REMOTE_TRANSPORTS: frozenset[str] = frozenset({"streamable_http", "sse"})
@@ -52,6 +53,7 @@ class SandboxConfig:
     env_passthrough: tuple[str, ...] = ()
     resources: dict[str, int] = field(default_factory=dict)
     seccomp: SeccompPolicy | None = None
+    egress_allowlist: EgressAllowlist | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,11 +87,16 @@ class ServerConfig:
     allow_insecure_http: bool = False
     sandbox: SandboxConfig | None = None
     oauth: OAuthConfig | None = None
+    egress_allowlist: EgressAllowlist | None = None
     redaction: tuple[RedactionRule, ...] = ()
 
     @property
     def is_remote(self) -> bool:
         return self.transport in REMOTE_TRANSPORTS
+
+    @property
+    def egress(self) -> EgressAllowlist | None:
+        return self.sandbox.egress_allowlist if self.sandbox is not None else self.egress_allowlist
 
     def expand_command(self, context: Mapping[str, str]) -> str:
         return expand_placeholders(
@@ -196,6 +203,7 @@ class WorkspaceConfig:
     extra_prompt_rules: tuple[TargetRule, ...] = ()
     extra_sandbox_resources: dict[str, dict[str, int]] = field(default_factory=dict)
     extra_sandbox_seccomp: dict[str, SeccompPolicy] = field(default_factory=dict)
+    extra_egress_allowlist: dict[str, EgressAllowlist] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

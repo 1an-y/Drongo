@@ -416,6 +416,10 @@ class RuntimeSession:
         cleaned, _ = redact_secret_values(value, {**self._secrets, **paths}, redact_keys=True)
         return redact(cleaned, scrub_keys=True)
 
+    def on_egress_denied(self) -> None:
+        if isinstance(self._store, SQLiteWALStateStore):
+            self._store.mark_session_targets_unknown(self._session_id, all_dispatched=True)
+
     def on_upstream_closed(self) -> None:
         """The upstream stream ended (exit, EOF, or reclamation)."""
         if isinstance(self._store, SQLiteWALStateStore):

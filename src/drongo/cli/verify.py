@@ -180,6 +180,7 @@ def run_verify(
                     env=env,
                     cwd=cwd,
                     timeout_ms=config.defaults.probe_timeout_ms,
+                    audit_path=config.defaults.audit_log,
                 )
             )
         except (IntegrityError, ConfigError, ProbeFailureError, ProcessTimeoutError) as exc:

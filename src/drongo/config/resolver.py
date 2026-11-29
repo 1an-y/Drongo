@@ -22,6 +22,18 @@ from drongo.policy import EffectivePolicy
 def workspace_launch_server(server: ServerConfig, workspace: WorkspaceConfig | None) -> ServerConfig:
     if workspace is None:
         return server
+    overlay = workspace.extra_egress_allowlist.get(server.name)
+    if overlay is not None:
+        if server.egress is None or server.isolation not in {"per-session", "per-workspace"}:
+            raise ConfigError("Workspace egress rules require a workspace-bound service egress allowlist.")
+        try:
+            egress = server.egress.tighten(overlay)
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+        if server.sandbox is not None:
+            server = replace(server, sandbox=replace(server.sandbox, egress_allowlist=egress))
+        else:
+            server = replace(server, egress_allowlist=egress)
     limits = workspace.extra_sandbox_resources.get(server.name)
     seccomp = workspace.extra_sandbox_seccomp.get(server.name)
     if limits is None and seccomp is None:
@@ -106,7 +118,8 @@ def resolve_effective_policy(
 
     if ws_path is not None:
         ws_config = load_workspace_config(ws_path)
-        for name in ws_config.extra_sandbox_resources.keys() | ws_config.extra_sandbox_seccomp.keys():
+        for name in (ws_config.extra_sandbox_resources.keys() | ws_config.extra_sandbox_seccomp.keys()
+                     | ws_config.extra_egress_allowlist.keys()):
             if name not in config.servers:
                 raise ConfigError("Unknown server in workspace sandbox overrides.")
             workspace_launch_server(config.servers[name], ws_config)

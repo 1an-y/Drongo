@@ -31,8 +31,31 @@ from drongo.protocol import (
     prune_initialize_result,
     unsupported_protocol_version_error,
 )
+from drongo.protocol.errors import NetworkPolicyDenied
 from drongo.protocol.policy_matrix import GOVERNED_METHODS, TARGET_CHANGED, TARGET_METHODS
 from drongo.transport.stdio import StdioFrameReader, StdioFrameWriter, write_diagnostic
+
+
+class GatewayFrameReader:
+    """Interrupt a frame read when the sandbox gateway denies an outbound connection."""
+
+    def __init__(self, reader, denied: asyncio.Event):
+        self.reader = reader
+        self.denied = denied
+
+    async def read_message(self):
+        read = asyncio.create_task(self.reader.read_message())
+        denial = asyncio.create_task(self.denied.wait())
+        try:
+            await asyncio.wait((read, denial), return_when=asyncio.FIRST_COMPLETED)
+            if self.denied.is_set():
+                raise NetworkPolicyDenied(dispatch_unknown=True)
+            return read.result()
+        finally:
+            for task in (read, denial):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(read, denial, return_exceptions=True)
 
 
 class BridgeInterceptor(Protocol):
@@ -64,6 +87,8 @@ class BridgeInterceptor(Protocol):
     def on_target_changed(self, kind: str) -> None: ...
 
     def on_upstream_closed(self) -> None: ...
+
+    def on_egress_denied(self) -> None: ...
 
     def keep_serving_without_upstream(self) -> bool: ...
 
@@ -161,7 +186,11 @@ class StdioProtocolBridge:
             await self._write_failed(msg, entry.client_id, exc)
 
     async def _write_failed(self, message, client_id, error):
-        if message.method in TARGET_METHODS and self._interceptor is not None:
+        if isinstance(error, NetworkPolicyDenied):
+            payload = make_error_response(client_id, DrongoErrorCode.POLICY_DENIED, str(error))
+            if message.method in GOVERNED_METHODS and self._interceptor is not None:
+                payload = self._interceptor.on_client_response(client_id, payload)
+        elif message.method in TARGET_METHODS and self._interceptor is not None:
             self._notify_upstream_closed()
             payload = self._interceptor.on_client_response(
                 client_id, make_error_response(client_id, JSONRPC_INTERNAL_ERROR, "Upstream write failed"),
@@ -306,6 +335,15 @@ class StdioProtocolBridge:
         while not self._closed:
             try:
                 msg = await self.upstream_reader.read_message()
+            except NetworkPolicyDenied as exc:
+                if self._interceptor is not None:
+                    self._interceptor.on_egress_denied()
+                self.registry.cancel_all_internal(exc)
+                for entry in self.registry.drain_client_requests():
+                    await self.client_writer.write_message(
+                        make_error_response(entry.client_id, DrongoErrorCode.POLICY_DENIED, str(exc))
+                    )
+                break
             except FrameTooLargeError as exc:
                 write_diagnostic(f"Upstream frame rejected: {exc}", stderr=self._stderr)
                 if exc.is_notification:
