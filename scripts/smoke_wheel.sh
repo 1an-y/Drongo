@@ -36,7 +36,4 @@ printf '%s\n' "$version"
 [[ "$version" == "drongo $expected" ]]
 "$drongo" init
 test -s "$DRONGO_HOME/drongo.yaml"
-hub="$("$drongo" hub)"
-printf '%s\n' "$hub"
-[[ "$hub" == *"not implemented"* ]]
 printf 'Isolated wheel smoke passed: %s\n' "$(basename "$wheel")"

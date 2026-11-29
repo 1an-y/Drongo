@@ -131,3 +131,7 @@ M22 由 `config` 解码沙箱声明，`integrity` 将规范化声明纳入 L1。
 ## v0.6.0 增量
 
 OAuth 网络调用由 `transport/` 执行，CLI 组装配置和存储回调。`storage/` 提供密文凭据接口与 SQLite 重放表，`runtime/` 保持既有治理，`policy/` 无 I/O。11 模块依赖 DAG 保持不变。
+
+## v1.0.0
+
+现行边界为 11 个模块。沙箱经 `process/` 接入，远程 MCP 和 OAuth 的 HTTP 客户端经 `transport/` 接入。下游守护进程使用标准库，状态由 `storage/` 持久化。稳定公开入口见 [v1.0.0 规格](SPEC-v1.0.0.md)。

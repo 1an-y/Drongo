@@ -1,5 +1,4 @@
-"""CLI entrypoint and command dispatch (init, import, trust, lock, plan, sync, verify,
-tokens, wrap, audit, daemon, hub)."""
+"""CLI entrypoint and command dispatch."""
 
 from __future__ import annotations
 
@@ -57,14 +56,6 @@ from drongo.sync.errors import SyncError
 #: Not in the per-command contract: an uncaught exception is a bug, and Ctrl-C is 128 + SIGINT.
 EXIT_INTERNAL_ERROR = 70
 EXIT_INTERRUPTED = 130
-
-HUB_NOTICE = (
-    "drongo hub is not implemented yet (v0.3 placeholder).\n"
-    "v0.3 will introduce `drongod`, a long-running daemon that owns shared upstream\n"
-    "connections, the approval workflow and session-level drift locks for every client.\n"
-    "In v0.1 each session runs through the per-process stdio proxy: `drongo wrap <server>`."
-)
-
 
 def build_parser() -> argparse.ArgumentParser:
     """Build the argument parser for the drongo CLI."""
@@ -403,11 +394,6 @@ def build_parser() -> argparse.ArgumentParser:
     logout = auth_sub.add_parser("logout", help="Clear local OAuth authorization.")
     logout.add_argument("server", metavar="SERVER_NAME")
 
-    subparsers.add_parser(
-        "hub",
-        help="v0.3 drongod daemon placeholder (not implemented in v0.1).",
-    )
-
     return parser
 
 
@@ -438,8 +424,15 @@ def run_cli(
     cwd: Path | None = None,
 ) -> int:
     """Parse CLI arguments, execute the command, and return the standardized exit code."""
-    parser = build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    arguments = list(argv) if argv is not None else sys.argv[1:]
+    if arguments[:1] == ["hub"]:
+        notice = "drongo hub is deprecated. Use drongo daemon start, stop, status, or reload."
+        legacy = argparse.ArgumentParser(prog="drongo hub", description=notice)
+        legacy.parse_args(arguments[1:])
+        print(notice)
+        return EXIT_OK
+
+    args = build_parser().parse_args(arguments)
 
     drongo_home = resolve_drongo_home(env)
     state_dir = resolve_drongo_state_dir(env)
@@ -625,10 +618,6 @@ def run_cli(
                 tail=args.tail,
                 denied_only=bool(args.denied_only),
             )
-
-        if args.command == "hub":
-            print(HUB_NOTICE)
-            return EXIT_OK
 
         raise ConfigError(f"Unsupported command: {args.command}")
     except ConfigError as exc:

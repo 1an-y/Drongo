@@ -1,8 +1,8 @@
-"""M04 acceptance: live session behaviors of `drongo wrap` and the audit / hub commands.
+"""M04 acceptance: live session behaviors of `drongo wrap` and the audit command.
 
 Covers strict mode, verification timeouts with process-group reclamation, the protocol
 whitelist and method matrix as seen through the proxy, cleanup on client disconnect,
-stdout purity of the real CLI subprocess, `drongo audit`, and the `drongo hub` placeholder.
+stdout purity of the real CLI subprocess, `drongo audit`, and the legacy `drongo hub` notice.
 """
 
 from __future__ import annotations
@@ -285,7 +285,7 @@ async def test_cli_subprocess_terminated_by_a_signal_still_reclaims_the_upstream
     assert "SESSION_CLOSED" in [record["event"] for record in sandbox.audit_records()]
 
 
-# -- drongo audit and drongo hub ----------------------------------------------------
+# -- drongo audit and legacy guidance ----------------------------------------------------
 
 
 def _events(result) -> list[str]:
@@ -365,10 +365,11 @@ def test_audit_command_handles_missing_malformed_and_invalid_input(sandbox) -> N
     assert sandbox.run("audit", "--tail", "-3").code == 3
 
 
-def test_hub_placeholder_explains_it_is_not_implemented(sandbox) -> None:
+def test_legacy_hub_preserves_success_and_points_to_daemon(sandbox) -> None:
     result = sandbox.run("hub")
-
     assert result.code == 0
-    assert "not implemented" in result.out
-    assert "drongod" in result.out and "v0.3" in result.out
-    assert "drongo wrap <server>" in result.out
+    assert "deprecated" in result.out and "drongo daemon" in result.out
+
+    help_result = sandbox.run_process("--help")
+    assert help_result.returncode == 0
+    assert "hub" not in help_result.stdout
