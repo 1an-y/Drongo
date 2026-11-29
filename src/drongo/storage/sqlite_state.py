@@ -194,7 +194,8 @@ _EXPECTED_COLUMNS = {
     **_V2_COLUMNS,
     "sse_replay": frozenset({"event_id", "session_id", "stream_id", "event_type", "payload", "created_at"}),
 }
-_OUR_TABLES = frozenset(_EXPECTED_COLUMNS)
+_CONTROL_COLUMNS = frozenset({"singleton", "frozen"})
+_OUR_TABLES = frozenset(_EXPECTED_COLUMNS) | {"emergency_control"}
 
 
 class ReplayCursorError(Exception):
@@ -207,6 +208,10 @@ class StateStoreError(Exception):
     Raised for a corrupt or unsupported database and for a database that cannot be
     written (lock timeout, full disk). Never raised for a CAS that simply did not match.
     """
+
+
+class EmergencyFrozenError(StateStoreError):
+    """The persisted emergency gate refused dispatch."""
 
 
 class ApprovalRaceLostError(StateStoreError):
@@ -308,7 +313,18 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
         self._verify_integrity()
         self._preflight_tables()
         self._migrate()
-        self._verify_schema()
+        with self._immediate() as conn:
+            self._verify_schema()
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'emergency_control'"
+            ).fetchone() is None:
+                conn.execute(
+                    "CREATE TABLE emergency_control ("
+                    "singleton INTEGER PRIMARY KEY CHECK (singleton = 1), "
+                    "frozen INTEGER NOT NULL CHECK (frozen IN (0, 1)))"
+                )
+                conn.execute("INSERT INTO emergency_control VALUES (1, 0)")
+            self._frozen(conn)
 
     def _verify_integrity(self) -> None:
         result = self._conn.execute("PRAGMA quick_check").fetchone()
@@ -377,6 +393,8 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
         if versions != list(range(1, schema_version + 1)):
             raise StateStoreError(f"'{self.db_path}' has an invalid schema migration history.")
         expected_columns = {1: _V1_COLUMNS, 2: _V2_COLUMNS, 3: _EXPECTED_COLUMNS}[schema_version]
+        if schema_version == 3 and "emergency_control" in tables:
+            expected_columns = {**expected_columns, "emergency_control": _CONTROL_COLUMNS}
         unexpected = (tables & _OUR_TABLES) - expected_columns.keys()
         if unexpected:
             raise StateStoreError("State database has unexpected tables for its schema version.")
@@ -648,6 +666,8 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
         created in the same transaction, as SPEC-v0.2 §6.1 requires."""
         with self._translated():
             with self._immediate() as conn:
+                if self._frozen(conn):
+                    raise EmergencyFrozenError("Drongo is frozen.")
                 conn.execute(
                     "INSERT INTO approvals (approval_id, session_id, server_name, tool_name, "
                     "l3_tool_hash, args_jcs_sha256, args_preview_redacted, status, created_at, "
@@ -715,6 +735,8 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
         if duration_ms is not None and (type(duration_ms) is not int or duration_ms <= 0):
             raise SyncUsageError("Invalid lease duration.")
         with self._translated(), self._immediate() as conn:
+            if self._frozen(conn):
+                return None
             now = _utc_now()
             row = conn.execute(
                 "SELECT a.session_id, s.workspace_path, a.server_name, a.tool_name, "
@@ -745,6 +767,43 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
                 (now, decision_reason, approval_id),
             )
             return lease_id
+
+    @staticmethod
+    def _frozen(conn: sqlite3.Connection) -> bool:
+        rows = conn.execute("SELECT singleton, frozen FROM emergency_control").fetchall()
+        if rows not in ([(1, 0)], [(1, 1)]):
+            raise StateStoreError("Invalid emergency control state.")
+        return bool(rows[0][1])
+
+    def is_frozen(self) -> bool:
+        with self._translated():
+            return self._frozen(self._require_conn())
+
+    def set_emergency_freeze(
+        self, frozen: bool, *, terminated_sessions: set[str],
+    ) -> tuple[int, int]:
+        with self._translated(), self._immediate() as conn:
+            self._frozen(conn)
+            conn.execute("UPDATE emergency_control SET frozen = ? WHERE singleton = 1", (frozen,))
+            if not frozen:
+                return 0, 0
+            now = _utc_now()
+            revoked = conn.execute(
+                "UPDATE approval_leases SET revoked_at = ? WHERE revoked_at IS NULL "
+                "AND (expires_at > ? OR (expires_at IS NULL AND session_id IN "
+                "(SELECT session_id FROM sessions WHERE closed_at IS NULL)))",
+                (now, now),
+            ).rowcount
+            conn.execute(
+                "UPDATE approvals SET status = 'CANCELLED', decided_at = ?, "
+                "decided_by = 'runtime', decision_reason = 'emergency_freeze' "
+                "WHERE status IN ('PENDING', 'APPROVED')", (now,),
+            )
+            unknown = sum(conn.execute(
+                "UPDATE tool_executions SET state = 'UNKNOWN', error_code = -32010 "
+                "WHERE session_id = ? AND state = 'DISPATCHED'", (session_id,),
+            ).rowcount for session_id in terminated_sessions)
+            return revoked, unknown
 
     def list_leases(self) -> list[dict[str, Any]]:
         with self._translated():
@@ -1004,6 +1063,8 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
                 ).fetchone()
                 if blocker is not None:
                     return exec_id or uuid.uuid4().hex, blocker[0]
+                if self._frozen(conn):
+                    raise EmergencyFrozenError("Drongo is frozen.")
                 if lease_id is not None and (
                     session_id is None or exec_id is not None or approval_id is not None
                     or self._matching_lease(

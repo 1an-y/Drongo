@@ -66,6 +66,8 @@ from drongo.storage import (
     ApprovalLedger,
     ApprovalRaceLostError,
     AuditSink,
+    EmergencyFrozenError,
+    SQLiteWALStateStore,
     StateStore,
     StateTransition,
     VerificationRecord,
@@ -526,9 +528,27 @@ class RuntimeSession:
         for name in failures:
             self._audit("PARAM_RULE_MATCHED", tool=tool_name, matched_rule=name)
 
+        if decision.action is DecisionAction.DENY:
+            return self._policy_denied(message, tool_name, decision)
+        if not local and (self._lock_entry is None or tool_name not in self._lock_entry.l3_tools):
+            return self._denied(
+                message.id, message.method, "UNKNOWN_TOOL", DrongoErrorCode.UNKNOWN_TOOL,
+                "tool is not in the locked L3 manifest", tool=tool_name,
+            )
+
+        if isinstance(self._store, SQLiteWALStateStore) and self._store.is_frozen():
+            arguments = self._tool_arguments(message)
+            if arguments is not None:
+                try:
+                    args_hash = jcs_sha256(arguments)
+                except (ValueError, TypeError):
+                    return self._invalid_arguments(message, "cannot be canonicalized")
+                blockers = self._store.unknown_blockers(self.server_name, tool_name, args_hash)
+                if blockers:
+                    return self._execution_unknown(message, tool_name, blockers[0]["exec_id"])
+            return self._frozen_response(message, tool_name)
+
         if local:
-            if decision.action is DecisionAction.DENY:
-                return self._policy_denied(message, tool_name, decision)
             if decision.action is DecisionAction.REQUIRE_APPROVAL:
                 ledger = self._store if isinstance(self._store, ApprovalLedger) else None
                 return self._approval_flow(message, tool_name, ledger, governed=governed)
@@ -537,15 +557,6 @@ class RuntimeSession:
             )
             return self.redact_outbound(self._discovery_response(message, tool_name))
 
-        # Policy first: a hidden tool is indistinguishable from a non-existent one.
-        if decision.action is DecisionAction.DENY:
-            return self._policy_denied(message, tool_name, decision)
-        # Then membership in the locked L3 manifest.
-        if self._lock_entry is None or tool_name not in self._lock_entry.l3_tools:
-            return self._denied(
-                message.id, message.method, "UNKNOWN_TOOL", DrongoErrorCode.UNKNOWN_TOOL,
-                "tool is not in the locked L3 manifest", tool=tool_name,
-            )
         ledger = self._store if isinstance(self._store, ApprovalLedger) else None
         needs_approval = decision.action is DecisionAction.REQUIRE_APPROVAL
         if needs_approval and ledger is None:
@@ -583,6 +594,8 @@ class RuntimeSession:
                     lease_id=lease_id,
                     **lease_binding,
                 )
+            except EmergencyFrozenError:
+                return self._frozen_response(message, tool_name)
             except ApprovalRaceLostError:
                 if lease_id is None:
                     raise
@@ -595,6 +608,13 @@ class RuntimeSession:
         self._audit("TOOL_CALL_ALLOWED", outcome=OUTCOME_ALLOWED, method=message.method,
                     tool=tool_name, **fields)
         return None  # forward through the bridge (ID translation)
+
+    def _frozen_response(self, message: JsonRpcMessage, tool_name: str) -> dict[str, Any]:
+        self._audit(
+            "EMERGENCY_BLOCKED", outcome=OUTCOME_DENIED, method=message.method,
+            tool=tool_name, code=int(DrongoErrorCode.POLICY_DENIED),
+        )
+        return make_error_response(message.id, DrongoErrorCode.POLICY_DENIED, "Drongo is frozen")
 
     def _discovery_response(self, message: JsonRpcMessage, name: str) -> dict[str, Any]:
         args = self._tool_arguments(message)
@@ -747,20 +767,24 @@ class RuntimeSession:
         l3_tool_hash = self._approval_tool_hash(tool_name)
         path_hashes = () if local else self._lease_path_hashes(arguments)
 
-        ledger.record_approval(
-            approval_id,
-            session_id=self._session_id,
-            server_name=self.server_name,
-            tool_name=tool_name,
-            l3_tool_hash=l3_tool_hash or "",
-            args_jcs_sha256=args_jcs_sha256,
-            args_preview_redacted="[REDACTED]" if governed else _args_preview(arguments),
-            created_at=created_at,
-            expires_at=expires_at,
-            exec_id=exec_id,
-            lease_eligible=not local,
-            path_prefix_hash=path_hashes[-1] if path_hashes else None,
-        )
+        try:
+            ledger.record_approval(
+                approval_id,
+                session_id=self._session_id,
+                server_name=self.server_name,
+                tool_name=tool_name,
+                l3_tool_hash=l3_tool_hash or "",
+                args_jcs_sha256=args_jcs_sha256,
+                args_preview_redacted="[REDACTED]" if governed else _args_preview(arguments),
+                created_at=created_at,
+                expires_at=expires_at,
+                exec_id=exec_id,
+                lease_eligible=not local,
+                path_prefix_hash=path_hashes[-1] if path_hashes else None,
+            )
+        except EmergencyFrozenError:
+            await self._answer_locally(message, self._frozen_response(message, tool_name))
+            return
         self._audit(
             "APPROVAL_CREATED",
             approval_id=approval_id,
@@ -833,6 +857,10 @@ class RuntimeSession:
                 exec_id=exec_id,
                 approval_id=approval_id,
             )
+        except EmergencyFrozenError:
+            await self._fail_preparation(ledger, exec_id, tool_name, approval_id, "emergency_freeze")
+            await self._answer_locally(message, self._frozen_response(message, tool_name))
+            return
         except ApprovalRaceLostError:
             await self._answer_locally(
                 message,
@@ -893,7 +921,9 @@ class RuntimeSession:
         reason = record.get("decision_reason") or status.lower()
         await self._fail_preparation(ledger, exec_id, tool_name, approval_id, reason)
         if status == "CANCELLED":
-            if reason == "drift_locked":
+            if reason == "emergency_freeze":
+                payload = self._frozen_response(message, tool_name)
+            elif reason == "drift_locked":
                 payload = self._denied(
                     message.id, message.method, "LOCK_DRIFT", DrongoErrorCode.LOCK_DRIFT,
                     "session is drift locked; the pending approval was cancelled",
@@ -954,7 +984,11 @@ class RuntimeSession:
             state = "FAILED" if error is not None else "COMPLETED"
             code = int(error["code"]) if isinstance(error, dict) and "code" in error else None
             try:
-                ledger.finish_execution(exec_id, state=state, error_code=code)
+                finished = ledger.finish_execution(exec_id, state=state, error_code=code)
+                if not finished and isinstance(ledger, SQLiteWALStateStore):
+                    record = ledger.get_execution(exec_id)
+                    if record is not None and record["state"] == "UNKNOWN":
+                        return execution_unknown_error(client_id, exec_id=exec_id)
             except Exception as exc:
                 self._audit(
                     "APPROVAL_LEDGER_ERROR", outcome=OUTCOME_DENIED, exec_id=exec_id,

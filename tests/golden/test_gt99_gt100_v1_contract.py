@@ -112,7 +112,7 @@ async def test_gt99_v06_upgrade_preserves_launch_evidence_credentials_and_ledger
 
 
 @pytest.mark.parametrize(("group", "commands"), [
-    ((), "init import plan trust lock doctor verify tokens wrap daemon audit approve sync state auth"),
+    ((), "init import plan trust lock doctor verify tokens wrap daemon audit approve sync state auth freeze panic unfreeze"),
     (("trust",), "workspace server"),
     (("daemon",), "start stop status reload"),
     (("approve",), "list allow leases revoke deny watch"),

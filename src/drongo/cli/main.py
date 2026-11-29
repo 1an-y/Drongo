@@ -24,6 +24,7 @@ from drongo.cli.daemon import (
     run_daemon_start,
     run_daemon_status,
     run_daemon_stop,
+    run_emergency,
 )
 from drongo.cli.doctor import run_doctor
 from drongo.cli.import_cmd import run_import
@@ -407,6 +408,17 @@ def build_parser() -> argparse.ArgumentParser:
     logout = auth_sub.add_parser("logout", help="Clear local OAuth authorization.")
     logout.add_argument("server", metavar="SERVER_NAME")
 
+    for operation, help_text in (
+        ("freeze", "Refuse new tool calls and revoke active leases."),
+        ("panic", "Freeze Drongo and terminate managed upstreams."),
+        ("unfreeze", "Resume tool calls under normal policy."),
+    ):
+        emergency = subparsers.add_parser(operation, help=help_text)
+        emergency.add_argument("--reason", help="Operator reason (required for unfreeze).")
+        emergency.add_argument("--json", action="store_true", dest="as_json")
+        if operation == "freeze":
+            emergency.add_argument("--terminate-inflight", action="store_true")
+
     return parser
 
 
@@ -622,6 +634,12 @@ def run_cli(
                     profile=args.profile,
                     daemon_mode=daemon_mode,
                 )
+            )
+
+        if args.command in {"freeze", "panic", "unfreeze"}:
+            return run_emergency(
+                state_dir=state_dir, operation=args.command, reason=args.reason,
+                terminate_inflight=getattr(args, "terminate_inflight", False), as_json=args.as_json,
             )
 
         if args.command == "audit":

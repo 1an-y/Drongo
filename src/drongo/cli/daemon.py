@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import json
 import os
 import secrets as _secrets
 import signal
@@ -76,7 +77,7 @@ from drongo.runtime.pool import (
     PoolIdentity,
     PoolLease,
 )
-from drongo.storage import AuditSink, SQLiteWALStateStore, StateStoreError
+from drongo.storage import AuditSink, SQLiteWALStateStore, StateStoreError, redact
 from drongo.storage.sqlite_state import ReplayCursorError
 from drongo.transport import (
     RemoteTransportError,
@@ -138,11 +139,12 @@ class _Attachment:
     shared upstream, plus the sink its responses return to."""
 
     def __init__(
-        self, pump: _InstancePump, lease: PoolLease, writer: asyncio.StreamWriter
+        self, pump: _InstancePump, lease: PoolLease, writer: asyncio.StreamWriter, session_id: str
     ) -> None:
         self.pump = pump
         self.lease = lease
         self.writer = writer
+        self.session_id = session_id
         self.registry = RequestRegistry(allocate_upstream_id=partial(next, pump.ids))
         self.epoch = 0
 
@@ -159,6 +161,9 @@ class _Attachment:
         pump = self.pump
         pump.daemon._check_pool_workspace(pump.entry)
         if message.kind is MessageKind.REQUEST:
+            if message.method == "tools/call" and pump.daemon._frozen:
+                self.response(make_error_response(message.id, DrongoErrorCode.POLICY_DENIED, "Drongo is frozen"))
+                return
             cached_initialize = (
                 message.method == "initialize" and pump.init_response is not None
             )
@@ -322,6 +327,10 @@ class DaemonServer:
         self._owned_paths: list[Path] = []
         self._stop_waiters: set[asyncio.StreamWriter] = set()
         self._stop = asyncio.Event()
+        self._emergency_lock = asyncio.Lock()
+        self._frozen = False
+        self._pool_generation = 0
+        self._terminating = False
         self._uds_server: asyncio.base_events.Server | None = None
         self._http_server: asyncio.base_events.Server | None = None
         self._background: list[asyncio.Task[None]] = []
@@ -357,7 +366,7 @@ class DaemonServer:
         self.config = load_config(
             self.drongo_home / "drongo.yaml", cwd=self.cwd, env=self.env
         )
-        self._check_store()
+        self._frozen = self._check_store()
         self._audit = AuditSink(self.config.defaults.audit_log)
 
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -552,17 +561,64 @@ class DaemonServer:
             }
         elif operation == "reload":
             reply = self._reload()
+        elif operation in ("freeze", "panic", "unfreeze"):
+            reply = await self._emergency_control(operation, control)
         else:
             return
         writer.write(encode_control(reply))
         await writer.drain()
 
-    def _check_store(self) -> None:
+    def _check_store(self) -> bool:
         store = SQLiteWALStateStore(self.state_dir)
         try:
             store.sweep()
+            return store.is_frozen()
         finally:
             store.close()
+
+    async def _emergency_control(self, operation: str, control: dict) -> dict[str, Any]:
+        reason = control.get("reason")
+        if (reason is not None and (not isinstance(reason, str) or not reason.strip()
+                                    or len(reason) > 1000)) or (operation == "unfreeze" and reason is None):
+            return {"op": "emergency_err", "code": EXIT_CONFIG_ERROR}
+        terminate = operation == "panic" or (
+            operation == "freeze" and control.get("terminate_inflight") is True
+        )
+        async with self._emergency_lock:
+            frozen = operation != "unfreeze"
+            pumps = tuple(self.pumps.values()) if terminate else ()
+            sessions = {
+                attachment.session_id
+                for pump in pumps
+                for attachment in pump.attachments.union(pump.pending.values())
+            }
+            try:
+                store = SQLiteWALStateStore(self.state_dir)
+                try:
+                    revoked, unknown = store.set_emergency_freeze(frozen, terminated_sessions=sessions)
+                finally:
+                    store.close()
+                self._frozen = frozen
+                if terminate:
+                    self._pool_generation += 1
+                    self._terminating = True
+                    try:
+                        for pump in pumps:
+                            pump.entry.drift_locked = True
+                            pump.task.cancel()
+                        await self.pool.close()
+                    finally:
+                        self._terminating = False
+                result = {
+                    "frozen": frozen, "revoked_leases": revoked, "unknown_executions": unknown,
+                }
+                self._audit.record(
+                    f"EMERGENCY_{operation.upper()}", **result,
+                    reason_provided=reason is not None, terminate_inflight=terminate,
+                )
+            except (StateStoreError, OSError):
+                return {"op": "emergency_err", "code": EXIT_CONFLICT}
+            return redact({"op": "emergency_ok", **result})
 
     def _reload(self) -> dict[str, Any]:
         try:
@@ -639,7 +695,11 @@ class DaemonServer:
 
     async def _handle_attach(self, control, reader, writer) -> None:
         name = control.get("server")
+        session_id = control.get("session_id")
+        generation = self._pool_generation
         try:
+            if self._terminating or not isinstance(session_id, str) or not session_id:
+                raise ConfigError("Invalid or unavailable daemon attachment.")
             server = self.config.servers[name]
             launch_hash = compute_l1_launch_hash(server)
             if control.get("l1_launch_hash") != launch_hash:
@@ -666,7 +726,7 @@ class DaemonServer:
                 launch_hash,
                 fingerprint_secrets(values),
                 server.isolation,
-                control.get("session_id"),
+                session_id,
                 workspace,
                 control.get("profile_name"),
                 sandbox_workspace=binding,
@@ -718,6 +778,10 @@ class DaemonServer:
             return
 
         entry = lease.entry
+        if generation != self._pool_generation:
+            lease.release()
+            self.pool.discard(entry)
+            return
         if self.config.servers.get(name) != server:
             lease.release()
             self._fan_out_drift(entry)
@@ -726,7 +790,7 @@ class DaemonServer:
         if pump is None or pump.entry is not entry:
             pump = _InstancePump(self, entry)
             self.pumps[entry.pool_key] = pump
-        attachment = _Attachment(pump, lease, writer)
+        attachment = _Attachment(pump, lease, writer, session_id)
         attachment.epoch = pump.epoch
         pump.attachments.add(attachment)
 
@@ -1019,3 +1083,39 @@ def run_daemon_reload(*, state_dir: Path) -> int:
         return EXIT_OK
     print("drongo daemon: reload failed", file=sys.stderr)
     return control.get("code", EXIT_CONFIG_ERROR)
+
+
+def run_emergency(*, state_dir: Path, operation: str, reason: str | None,
+                  terminate_inflight: bool, as_json: bool) -> int:
+    if (operation == "unfreeze" and reason is None) or (
+        reason is not None and (not reason.strip() or len(reason) > 1000)
+    ):
+        print("drongo: --reason must contain 1 to 1000 characters.", file=sys.stderr)
+        return EXIT_CONFIG_ERROR
+    try:
+        path = state_dir / SOCKET_FILENAME
+        mode = path.lstat().st_mode
+        if not stat.S_ISSOCK(mode) or stat.S_IMODE(mode) != 0o600:
+            raise ConfigError("Invalid drongod control socket.")
+        reply = _uds_control_request(state_dir, {
+            "op": operation, "reason": reason, "terminate_inflight": terminate_inflight,
+        }, timeout_s=30)
+    except (OSError, ConfigError):
+        reply = None
+    if reply is None or reply.get("op") != "emergency_ok":
+        print("drongo: emergency control could not be confirmed.", file=sys.stderr)
+        return EXIT_CONFLICT
+    result = {key: reply.get(key) for key in ("frozen", "revoked_leases", "unknown_executions")}
+    if type(result["frozen"]) is not bool or any(
+        type(result[key]) is not int or result[key] < 0
+        for key in ("revoked_leases", "unknown_executions")
+    ):
+        print("drongo: invalid emergency control reply.", file=sys.stderr)
+        return EXIT_CONFLICT
+    if as_json:
+        print(json.dumps(result, sort_keys=True))
+    else:
+        print(f"Drongo {'frozen' if result['frozen'] else 'unfrozen'}"
+              f" | revoked leases {result['revoked_leases']}"
+              f" | UNKNOWN executions {result['unknown_executions']}")
+    return EXIT_OK
