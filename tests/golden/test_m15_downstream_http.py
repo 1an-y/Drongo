@@ -69,6 +69,7 @@ async def open_events(port, path, token, sid):
     head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
     assert b"200 OK" in head and b"text/event-stream" in head
     assert await asyncio.wait_for(reader.readuntil(b"\n\n"), 5) == b": ready\n\n"
+    assert (await asyncio.wait_for(reader.readuntil(b"\n\n"), 5)).startswith(b"id: ")
     return reader, writer
 
 

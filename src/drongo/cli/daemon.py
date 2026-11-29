@@ -77,6 +77,7 @@ from drongo.runtime.pool import (
     PoolLease,
 )
 from drongo.storage import AuditSink, SQLiteWALStateStore, StateStoreError
+from drongo.storage.sqlite_state import ReplayCursorError
 from drongo.transport import (
     RemoteTransportError,
     RemoteUpstream,
@@ -315,6 +316,7 @@ class DaemonServer:
         self._audit: AuditSink | None = None
         self.pumps: dict[str, _InstancePump] = {}
         self._http: DownstreamHttp | None = None
+        self._replay_store: SQLiteWALStateStore | None = None
         self._connections: set[asyncio.StreamWriter] = set()
         self._handlers: set[asyncio.Task] = set()
         self._owned_paths: list[Path] = []
@@ -387,10 +389,13 @@ class DaemonServer:
             if http.enabled:
                 token = generate_token()
                 self._write_lifecycle_file(TOKEN_FILENAME, token + "\n")
+                self._replay_store = SQLiteWALStateStore(self.state_dir)
+                self._replay_store.prune_replay()
                 self._http = DownstreamHttp(
                     token,
                     self._run_http_session,
                     lambda name: name in self.config.servers,
+                    replay=self._replay_store, cursor_error=ReplayCursorError,
                 )
                 self._http_server = await asyncio.start_server(
                     self._accept_http, "127.0.0.1", http.bind_port
@@ -400,6 +405,8 @@ class DaemonServer:
                 ready(EXIT_OK)
             self._log(f"listening on {path}")
             self._schedule(self._reap_loop(daemon_config.idle_ttl_ms))
+            if self._replay_store is not None:
+                self._schedule(self._prune_replay_loop())
             await self._stop.wait()
         finally:
             try:
@@ -431,6 +438,14 @@ class DaemonServer:
             if self._http is not None:
                 await self._http.reap(idle_ttl_ms)
 
+    async def _prune_replay_loop(self) -> None:
+        while True:
+            await asyncio.sleep(5)
+            try:
+                self._replay_store.prune_replay()
+            except StateStoreError:
+                self._log("SSE replay cleanup failed")
+
     async def _shutdown(self) -> None:
         for server in (self._uds_server, self._http_server):
             if server is not None:
@@ -454,6 +469,8 @@ class DaemonServer:
             for task in list(self._background):
                 task.cancel()
             await asyncio.gather(*self._background, return_exceptions=True)
+            if self._replay_store is not None:
+                self._replay_store.close()
             for path in reversed(self._owned_paths):
                 _remove_quiet(path)
             for writer in self._stop_waiters:

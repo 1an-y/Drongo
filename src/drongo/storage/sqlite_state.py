@@ -43,6 +43,7 @@ from drongo.storage.state import (
 STATE_DB_FILENAME = "state.db"
 SUPPORTED_SCHEMA_VERSION = 3
 REPLAY_MAX_EVENTS = 1024
+REPLAY_MAX_BYTES = 16 * 1024 * 1024
 REPLAY_MAX_EVENT_BYTES = 256 * 1024
 REPLAY_TTL_SECONDS = 300
 #: Terminal execution records younger than this are kept (SPEC-v0.2 §6.5).
@@ -301,6 +302,7 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
                 "refusing to work with a weaker journal."
             )
         self._conn.execute("PRAGMA synchronous=FULL")
+        self._conn.execute("PRAGMA journal_size_limit=4194304")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
         self._verify_integrity()
@@ -436,6 +438,11 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
             "DELETE FROM sse_replay WHERE event_id <= (SELECT event_id FROM sse_replay "
             "ORDER BY event_id DESC LIMIT 1 OFFSET ?)", (REPLAY_MAX_EVENTS,)
         )
+        conn.execute(
+            "DELETE FROM sse_replay WHERE event_id IN (SELECT event_id FROM "
+            "(SELECT event_id, SUM(length(payload)) OVER (ORDER BY event_id DESC) AS bytes "
+            "FROM sse_replay) WHERE bytes > ?)", (REPLAY_MAX_BYTES,)
+        )
 
     def prune_replay(self) -> None:
         with self._translated(), self._immediate() as conn:
@@ -443,7 +450,7 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
 
     def add_replay_event(self, session_id: str, stream_id: str, event_type: str,
                          payload: Mapping[str, Any]) -> tuple[int, bytes]:
-        data = json.dumps(redact(payload), ensure_ascii=True, allow_nan=False).encode()
+        data = json.dumps(redact(payload, scrub_keys=True), ensure_ascii=True, allow_nan=False).encode()
         if len(data) > REPLAY_MAX_EVENT_BYTES:
             raise StateStoreError("SSE replay event exceeds its persistence size limit.")
         with self._translated(), self._immediate() as conn:
@@ -465,11 +472,22 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
             if cursor is not None:
                 stream_id = cursor[0]
                 rows = conn.execute(
-                    "SELECT event_id, payload FROM sse_replay WHERE session_id = ? AND stream_id = ? "
+                    "SELECT event_id, payload FROM sse_replay WHERE session_id = ? AND stream_id = ? AND event_type = 'message' "
                     "AND event_id > ? ORDER BY event_id", (session_id, stream_id, event_id),
                 ).fetchall()
                 return stream_id, rows
         raise ReplayCursorError("SSE replay cursor is unavailable.")
+
+    def delete_replay(self, session_id: str) -> None:
+        with self._translated(), self._immediate() as conn:
+            conn.execute("DELETE FROM sse_replay WHERE session_id = ?", (session_id,))
+
+    def is_completed_cursor(self, session_id: str, event_id: int) -> bool:
+        with self._translated():
+            return self._require_conn().execute(
+                "SELECT 1 FROM sse_replay WHERE session_id = ? AND event_id = ? AND event_type = 'message'",
+                (session_id, event_id),
+            ).fetchone() is not None
 
     def close(self) -> None:
         """Close the connection; SQLite then checkpoints and removes -wal / -shm."""

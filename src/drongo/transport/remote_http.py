@@ -34,9 +34,12 @@ import httpx
 
 from drongo.protocol import (
     MAX_FRAME_BYTES,
+    MessageKind,
     JsonRpcMessage,
+    InvalidJsonRpcError,
     check_message_frame_size,
     parse_jsonrpc_bytes,
+    is_supported_protocol_version,
     serialize_jsonrpc,
 )
 from drongo.transport.stdio import write_diagnostic
@@ -231,6 +234,20 @@ class RemoteFrameWriter:
         await self._upstream.aclose()
 
 
+@dataclass(slots=True)
+class _SSECursor:
+    event_id: str | None = None
+    seen: dict[str, None] = field(default_factory=dict)
+    expected: tuple[type, Any] | None = None
+    complete: bool = False
+
+    def advance(self, event_id: str) -> None:
+        self.event_id = event_id
+        self.seen[event_id] = None
+        if len(self.seen) > 1024:
+            self.seen.pop(next(iter(self.seen)))
+
+
 class RemoteUpstream:
     """One remote MCP upstream connection: sequential POST pump + incoming queue.
 
@@ -259,6 +276,8 @@ class RemoteUpstream:
         self._outgoing: "asyncio.Queue[bytes]" = asyncio.Queue(maxsize=256)
         self._post_url: str | None = None
         self._session_id: str | None = None
+        self._protocol_version: str | None = None
+        self._initialize_id: tuple[type, Any] | None = None
         self._failure: Exception | None = None
         self._tasks: list[asyncio.Task[None]] = []
         self._closed = False
@@ -374,7 +393,8 @@ class RemoteUpstream:
 
     def _fail(self, exc: Exception) -> None:
         if self._failure is None:
-            self._failure = exc
+            redactor = self._endpoint.oauth_redact
+            self._failure = RemoteTransportError(redactor(str(exc))) if redactor is not None else exc
         # Release legacy-SSE senders waiting for endpoint discovery: they re-check
         # the failure and refuse.
         self._endpoint_ready.set()
@@ -398,6 +418,8 @@ class RemoteUpstream:
         }
         if self._session_id is not None:
             headers["mcp-session-id"] = self._session_id
+        if self._protocol_version is not None:
+            headers["MCP-Protocol-Version"] = self._protocol_version
         # Resolved secrets become request headers here and nowhere else (memory only).
         headers.update(self._endpoint.secrets)
         return headers
@@ -431,28 +453,33 @@ class RemoteUpstream:
     async def _post_once(self, raw: bytes) -> None:
         assert self._client is not None
         is_initialize = _is_initialize_request(raw)
+        cursor = _SSECursor(expected=_request_identity(raw))
+        if is_initialize:
+            self._initialize_id = cursor.expected
+        streaming = False
         try:
-            async with self._stream(
-                self._client, "POST",
-                self._post_url,
-                content=raw,
-                headers=self._request_headers(for_sse=False),
-                retry_safe=_is_safe_auth_retry(raw),
-            ) as response:
-                self._reject_response_status(response, context="POST")
-                self._capture_session_id(response.headers)
-                content_type = response.headers.get("content-type", "")
-                if "text/event-stream" in content_type:
-                    await self._consume_sse(response.aiter_lines(), discover=False)
-                elif "application/json" in content_type:
-                    body = await response.aread()
-                    self._push_json_body(body)
-                else:
-                    # e.g. 202 Accepted with an empty body: the response arrives on the
-                    # SSE channel instead; nothing to push here.
-                    await response.aread()
+            try:
+                async with self._stream(
+                    self._client, "POST", self._post_url, content=raw,
+                    headers=self._request_headers(for_sse=False), retry_safe=_is_safe_auth_retry(raw),
+                ) as response:
+                    self._reject_response_status(response, context="POST")
+                    self._capture_session_id(response.headers)
+                    content_type = response.headers.get("content-type", "")
+                    if "text/event-stream" in content_type:
+                        streaming = self._endpoint.transport == "streamable_http"
+                        await self._consume_sse(response.aiter_lines(), discover=False, cursor=cursor if streaming else None)
+                    elif "application/json" in content_type:
+                        self._push_json_body(await response.aread())
+                    else:
+                        await response.aread()
+            except httpx.TransportError:
+                if not streaming:
+                    raise RemoteTransportError("Remote POST connection interrupted.") from None
+            if streaming and cursor.expected is not None and not cursor.complete:
+                await self._resume_stream(cursor)
         finally:
-            if is_initialize and not self._get_channel_started and not self._closed:
+            if is_initialize and not self._get_channel_started and not self._closed and not asyncio.current_task().cancelling():
                 self._start_get_channel_tolerant()
 
     def _capture_session_id(self, headers: httpx.Headers) -> None:
@@ -489,6 +516,18 @@ class RemoteUpstream:
                 raise RemoteTransportError("Invalid authenticated upstream frame.") from None
             if len(raw) > MAX_FRAME_BYTES:
                 raise RemoteTransportError("Redacted upstream frame exceeds the size limit.")
+        if self._initialize_id is not None:
+            try:
+                message = parse_jsonrpc_bytes(raw)
+            except InvalidJsonRpcError:
+                message = None
+            if message is not None and message.kind is MessageKind.RESPONSE and (
+                type(message.id), message.id
+            ) == self._initialize_id:
+                self._initialize_id = None
+                version = message.result.get("protocolVersion") if isinstance(message.result, dict) else None
+                if is_supported_protocol_version(version):
+                    self._protocol_version = version
         self._incoming.put_nowait(raw)
 
     # -- SSE ---------------------------------------------------------------------
@@ -513,27 +552,51 @@ class RemoteUpstream:
 
     async def _run_get_channel(self) -> None:
         assert self._sse_client is not None
+        cursor = _SSECursor()
         try:
-            async with self._stream(
-                self._sse_client, "GET",
-                self._endpoint.url,
-                headers=self._request_headers(for_sse=True), retry_safe=True,
-            ) as response:
-                if response.status_code == 405:
-                    # The server offers no GET channel: notifications ride on POSTs only.
-                    return
-                self._reject_response_status(response, context="GET channel")
-                content_type = response.headers.get("content-type", "")
-                if "text/event-stream" not in content_type:
-                    raise RemoteTransportError(
-                        f"GET channel returned unexpected content-type {content_type!r}"
-                    )
-                await self._consume_sse(response.aiter_lines(), discover=False)
+            try:
+                async with self._stream(
+                    self._sse_client, "GET", self._endpoint.url,
+                    headers=self._request_headers(for_sse=True), retry_safe=True,
+                ) as response:
+                    if response.status_code == 405:
+                        return
+                    self._check_sse_response(response, context="GET channel")
+                    await self._consume_sse(response.aiter_lines(), discover=False, cursor=cursor)
+            except httpx.TransportError:
+                pass
+            await self._resume_stream(cursor)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            # Losing the notification channel is a transport failure like any other.
             self._fail(exc)
+
+    def _check_sse_response(self, response, *, context: str) -> None:
+        self._reject_response_status(response, context=context)
+        if "text/event-stream" not in response.headers.get("content-type", ""):
+            raise RemoteTransportError(f"{context} did not return an SSE stream.")
+
+    async def _resume_stream(self, cursor: _SSECursor) -> None:
+        assert self._sse_client is not None
+        if cursor.event_id is None:
+            raise RemoteTransportError("SSE stream lost without a resumable event cursor.")
+        for attempt in range(3):
+            if attempt:
+                await asyncio.sleep(0.2 * attempt)
+            headers = {**self._request_headers(for_sse=True), "Last-Event-ID": cursor.event_id}
+            try:
+                async with self._stream(self._sse_client, "GET", self._endpoint.url,
+                                        headers=headers, retry_safe=True) as response:
+                    self._check_sse_response(response, context="SSE replay")
+                    session = response.headers.get("mcp-session-id")
+                    if session is not None and session != self._session_id:
+                        raise RemoteTransportError("SSE replay changed the MCP session.")
+                    await self._consume_sse(response.aiter_lines(), discover=False, cursor=cursor, replay=True)
+            except httpx.TransportError:
+                pass
+            if cursor.complete:
+                return
+        raise RemoteTransportError("SSE replay did not recover the stream within the retry budget.")
 
     async def _run_sse_channel(self, url: str, *, discover_endpoint: bool) -> None:
         assert self._sse_client is not None
@@ -545,7 +608,7 @@ class RemoteUpstream:
                 content_type = response.headers.get("content-type", "")
                 if "text/event-stream" not in content_type:
                     raise RemoteTransportError(
-                        f"SSE channel returned unexpected content-type {content_type!r}"
+                        "SSE channel returned unexpected content-type"
                     )
                 await self._consume_sse(response.aiter_lines(), discover=discover_endpoint)
         except asyncio.CancelledError:
@@ -553,36 +616,58 @@ class RemoteUpstream:
         except Exception as exc:
             self._fail(exc)
 
-    async def _consume_sse(self, lines: Any, *, discover: bool) -> None:
-        """Parse one SSE stream; `message` frames join the incoming queue.
-
-        In discovery mode the first `endpoint` event sets the POST target — validated
-        same-origin against the configured URL (fail-closed on any deviation, so a
-        malicious server cannot redirect our POSTs across the network)."""
+    async def _consume_sse(self, lines: Any, *, discover: bool, cursor: _SSECursor | None = None,
+                           replay: bool = False) -> None:
+        """Commit the cursor only after the complete event has been accepted."""
         event_name: str | None = None
+        event_id: str | None = None
         data_parts: list[str] = []
+        size = 0
         async for line in lines:
-            if line == "" or line == "\r":
-                if event_name is None and not data_parts:
-                    continue
-                await self._dispatch_sse_event(
-                    event_name or _SSE_EVENT_MESSAGE,
-                    "\n".join(data_parts),
-                    discover=discover,
-                )
-                event_name = None
-                data_parts = []
+            if line in ("", "\r"):
+                data = "\n".join(data_parts)
+                event = event_name or _SSE_EVENT_MESSAGE
+                if cursor is None:
+                    await self._dispatch_sse_event(event, data, discover=discover)
+                elif event_id not in cursor.seen:
+                    if replay and data and not event_id:
+                        raise RemoteTransportError("SSE replay delivered an event without a resumable ID.")
+                    await self._dispatch_sse_event(event, data, discover=discover)
+                    if event_id == "":
+                        cursor.event_id = None
+                        if replay:
+                            raise RemoteTransportError("SSE replay reset the stream cursor.")
+                    elif event_id is not None:
+                        cursor.advance(event_id)
+                    elif data:
+                        cursor.event_id = None
+                    if data and event == _SSE_EVENT_MESSAGE and cursor.expected is not None:
+                        try:
+                            message = parse_jsonrpc_bytes(data.encode())
+                        except InvalidJsonRpcError:
+                            message = None
+                        if message is not None and message.kind is MessageKind.RESPONSE and (
+                            type(message.id), message.id
+                        ) == cursor.expected:
+                            cursor.complete = True
+                            return
+                event_name, event_id, data_parts, size = None, None, [], 0
                 continue
-            if line.startswith(":"):
+            field, separator, value = line.partition(":")
+            if not separator and not field:
                 continue
-            if line.startswith("event:"):
-                event_name = line[len("event:") :].strip()
-            elif line.startswith("data:"):
-                part = line[len("data:") :]
-                if part.startswith(" "):
-                    part = part[1:]
-                data_parts.append(part)
-            # Unrecognized SSE fields (id:, retry:) are ignored.
+            value = value.removeprefix(" ")
+            if field == "event":
+                event_name = value
+            elif field == "id" and cursor is not None:
+                if len(value) > 1024 or any(not 32 <= ord(char) <= 126 for char in value):
+                    raise RemoteTransportError("SSE stream supplied an invalid event cursor.")
+                event_id = value
+            elif field == "data":
+                size += len(value.encode()) + 1
+                if size > _MAX_SSE_EVENT_BYTES + 1:
+                    raise RemoteTransportError("SSE event exceeds the frame limit.")
+                data_parts.append(value)
 
     async def _dispatch_sse_event(self, event: str, data: str, *, discover: bool) -> None:
         if not data:
@@ -635,3 +720,13 @@ def _is_safe_auth_retry(raw: bytes) -> bool:
     except Exception:
         return False
     return message.method in {"initialize", "tools/list", "ping"}
+
+
+def _request_identity(raw: bytes) -> tuple[type, Any] | None:
+    try:
+        message = parse_jsonrpc_bytes(raw)
+    except InvalidJsonRpcError:
+        return None
+    if message.kind is MessageKind.REQUEST:
+        return type(message.id), message.id
+    return None

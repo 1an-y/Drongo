@@ -143,25 +143,28 @@ def scrub_text(text: str) -> str:
     return text
 
 
-def redact(value: Any) -> Any:
+def redact(value: Any, *, scrub_keys: bool = False) -> Any:
     """Return a copy of `value` with every value under a sensitive key replaced, and
     every known secret value masked inside strings."""
     if isinstance(value, Mapping):
         return {
-            key: (_redact_sensitive_value(item) if is_sensitive_key(key) else redact(item))
+            (scrub_text(key) if scrub_keys and isinstance(key, str) else key): (
+                _redact_sensitive_value(item, scrub_keys=scrub_keys)
+                if is_sensitive_key(key) else redact(item, scrub_keys=scrub_keys)
+            )
             for key, item in value.items()
         }
     if isinstance(value, (list, tuple)):
-        return [redact(item) for item in value]
+        return [redact(item, scrub_keys=scrub_keys) for item in value]
     if isinstance(value, str):
         return scrub_text(value)
     return value
 
 
-def _redact_sensitive_value(value: Any) -> Any:
+def _redact_sensitive_value(value: Any, *, scrub_keys: bool = False) -> Any:
     """Redact the value of a sensitive key, keeping nested key names for debuggability."""
     if isinstance(value, Mapping):
-        return {key: REDACTED for key in value}
+        return {(scrub_text(key) if scrub_keys and isinstance(key, str) else key): REDACTED for key in value}
     if isinstance(value, (list, tuple)):
         return [REDACTED for _ in value]
     return REDACTED
