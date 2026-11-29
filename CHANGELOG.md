@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.2.0]
+
+- **M36.** Added pure lexical resource and prompt policy rules with monotonic workspace overlays and default-deny evaluation.
+- **M37.** Routed `resources/read` and `prompts/get` through scoped approval leases, audit, redaction, emergency controls and the `UNKNOWN` ledger.
+- **M38.** Added native sandbox coverage for tool, resource and prompt calls in one session. Verified v1.1.0 lock, execution history, emergency state and SSE replay compatibility.
+
 ## [1.1.0]
 
 - **M33.** Added `audit tail` filters and `audit stats` summaries for decisions, approval waits, sandbox startup and unresolved executions. Retained the existing audit flags.
@@ -62,6 +68,7 @@
 - Client import with secret references and redacted integrity and sync plans. `sync` defaults to all enabled clients and reports launch fields it clears during explicit adoption.
 - Apache-2.0 packaging, Linux and macOS CI on Python 3.12 and 3.13, isolated wheel smoke tests, and Trusted Publishing workflows for TestPyPI and PyPI.
 
+[1.2.0]: https://github.com/1an-y/Drongo/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/1an-y/Drongo/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/1an-y/Drongo/compare/v0.6.0...v1.0.0
 [0.6.0]: https://github.com/1an-y/Drongo/compare/v0.5.0...v0.6.0

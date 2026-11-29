@@ -10,11 +10,11 @@
 
 Drongo is a declarative Model Context Protocol (MCP) control plane and runtime security gateway. Define your upstream servers once, sync their proxy entries across supported clients, and enforce the same tool policy when each client calls them. Drongo 1.0 freezes the configuration, lockfile, state ledger, CLI and protocol contracts for the 1.x series. Existing v0.5.0 and v0.6.0 configurations and locks carry forward without a mandatory relock. See the [1.0 contract](docs/SPEC-v1.0.0.md).
 
-| Capability | Drongo 1.1 support |
+| Capability | Drongo 1.2 support |
 | --- | --- |
 | Upstreams | Local stdio, remote Streamable HTTP and legacy SSE |
 | Integrity | RFC 8785 launch and tool hashes, declared supply-chain guarantees, remote TLS evidence, protocol and capability validation |
-| Governance | Default-deny tool and parameter policies, workspace restrictions, approval leases, durable execution history and the `UNKNOWN` recovery gate |
+| Governance | Default-deny tool, resource and prompt policies, lexical parameter assertions, workspace restrictions, approval leases, durable execution history and the `UNKNOWN` recovery gate |
 | Daemon and discovery | Same-user Unix sockets, authenticated loopback HTTP, four pool isolation modes and policy-filtered progressive tool discovery |
 | Remote authentication and recovery | OAuth PKCE loopback and manual login, single-flight refresh, upstream SSE resume and bounded downstream replay persisted in SQLite |
 | Process confinement | Opt-in Linux bubblewrap and macOS Seatbelt for local stdio, with fail-closed startup and `drongo doctor` diagnostics |
@@ -193,6 +193,10 @@ drongo approve revoke LEASE_ID
 ```
 
 Drongo checks current tool policy, parameter rules, integrity and the `UNKNOWN` ledger before a leased call. Pending approvals remain bound to their own sessions. Drift and tool-list changes revoke the server's leases.
+
+## Resource and prompt policies
+
+`resource_rules` and `prompt_rules` explicitly govern `resources/read` and `prompts/get`. Match the server and target, then apply `ALLOW`, `REQUIRE_APPROVAL` or `DENY` with optional lexical assertions. Workspace `extra_resource_rules` and `extra_prompt_rules` tighten the effective decision. Approval leases bind the operation kind, target and policy contract. Interrupted dispatches use the same `UNKNOWN` recovery gate as tool calls. Existing locks can be used directly. [Configuration and URI semantics](docs/SPEC-v1.2.0.md)
 
 ## Audit and emergency controls
 

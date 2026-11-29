@@ -421,6 +421,8 @@ async def _run_server(raw_args: argparse.Namespace) -> int:
             return
 
         if method in {"resources/read", "prompts/get"}:
+            if params.get("_meta", {}).get("test_hold"):
+                await asyncio.sleep(30)
             if getattr(args, "target_crash", False):
                 os._exit(73)
             result = {"method": method, "payload": os.environ.get("TARGET_SECRET", "safe"),

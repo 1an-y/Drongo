@@ -20,14 +20,19 @@ _URI = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*):(?://([^/?#]*))?([^?#]*)([?#].*)?"
 
 
 def target_operands(method: str, server: str, params: object) -> tuple[str, dict[str, object]] | None:
-    if not isinstance(params, dict):
+    if not isinstance(params, dict) or ("_meta" in params and not isinstance(params["_meta"], dict)):
         return None
     if method == "prompts/get":
         name = params.get("name")
         arguments = params.get("arguments", {})
         if not isinstance(name, str) or not name or any(ord(c) < 32 or ord(c) == 127 for c in name):
             return None
-        if not isinstance(arguments, dict) or any(not isinstance(v, str) for v in arguments.values()):
+        if not isinstance(arguments, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in arguments.items()):
+            return None
+        try:
+            for text in (name, *arguments, *arguments.values()):
+                text.encode("utf-8")
+        except UnicodeError:
             return None
         return name, {"name": name, "arguments": arguments, "server": server}
 
