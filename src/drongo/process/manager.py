@@ -10,9 +10,14 @@ from collections.abc import Awaitable, Mapping, Sequence
 from pathlib import Path
 from typing import TypeVar
 
-from drongo.config import ServerConfig, build_placeholder_context, resolve_drongo_home
+from drongo.config import (
+    ConfigError,
+    ServerConfig,
+    build_placeholder_context,
+    resolve_drongo_home,
+)
 from drongo.process.env import build_clean_env, build_server_env
-from drongo.sandbox import compile_bwrap, probe_bwrap
+from drongo.sandbox import prepare_sandbox
 
 T = TypeVar("T")
 
@@ -143,13 +148,40 @@ async def spawn_server_stdio(
     if policy is None or not policy.enabled:
         return await _spawn((command, *args), launch_env, cwd, SUBPROCESS_STREAM_LIMIT)
 
-    backend = await probe_bwrap(policy.network)
-    with compile_bwrap(
-        backend, policy, command, args, context=context, launch_env=launch_env,
+    async with prepare_sandbox(
+        policy,
+        command,
+        args,
+        context=context,
+        launch_env=launch_env,
+        cwd=cwd,
         drongo_home=resolve_drongo_home(host_env),
         workspace_bound=server.isolation not in {"per-profile", "shared"},
-    ) as (argv, descriptors):
-        return await _spawn(argv, launch_env, cwd, SUBPROCESS_STREAM_LIMIT, descriptors)
+    ) as launch:
+        child = await _spawn(
+            launch.argv,
+            launch_env,
+            launch.cwd,
+            SUBPROCESS_STREAM_LIMIT,
+            launch.descriptors,
+        )
+        if launch.ready:
+            try:
+                assert child.stdout is not None
+                async with asyncio.timeout(5):
+                    marker = await child.stdout.readexactly(len(launch.ready))
+                if marker != launch.ready:
+                    raise ConfigError(
+                        "Seatbelt bootstrap returned an invalid readiness marker."
+                    )
+            except BaseException as exc:
+                await child.terminate_process_group()
+                if isinstance(exc, (TimeoutError, asyncio.IncompleteReadError)):
+                    raise ConfigError(
+                        "Seatbelt rejected the profile or failed before bootstrap readiness."
+                    ) from exc
+                raise
+        return child
 
 
 async def _spawn(

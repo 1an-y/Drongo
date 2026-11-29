@@ -16,6 +16,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from drongo.config import ConfigError, SandboxConfig, expand_placeholders
+from drongo.sandbox.paths import runtime_paths
 
 BWRAP = Path("/usr/bin/bwrap")
 _SYSTEM_DIRS = (
@@ -210,22 +211,6 @@ def _grant_source(raw: str, requested: Path, context: Mapping[str, str]) -> Path
     return resolved
 
 
-def _runtime_paths(executable: Path, real_executable: Path) -> set[Path]:
-    paths = {real_executable}
-    for binary in (executable, real_executable):
-        prefix = binary.parent.parent
-        if binary.parent.name != "bin" or prefix in {Path("/"), Path("/usr")}:
-            continue
-        library = prefix / "lib"
-        if (
-            (prefix / "pyvenv.cfg").is_file()
-            or (library / "node_modules").is_dir()
-            or (library.is_dir() and any(library.glob("python[0-9]*")))
-        ):
-            paths.add(prefix.resolve(strict=True))
-    return paths
-
-
 def _executable_aliases(executable: Path) -> dict[Path, Path]:
     """Find interpreter aliases outside the mounted prefixes, e.g. uv version links."""
     pending = list(executable.parts[1:])
@@ -354,7 +339,7 @@ def compile_bwrap(
                 mounts[target] = (target.resolve(strict=True), False)
         system_roots = {source for source, _ in mounts.values()}
 
-        for source in _runtime_paths(executable, real_executable):
+        for source in runtime_paths(executable, real_executable):
             mounts[source] = (source, False)
         if workspace_bound:
             mounts[workspace] = (workspace, False)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping, Sequence
+from sys import platform
 
 from drongo.config import ConfigError, ServerConfig
 
@@ -75,5 +76,13 @@ def build_server_env(
     ):
         raise ConfigError(
             "Sandbox environment cannot include host loader or locale overrides."
+        )
+    if platform == "darwin" and any(
+        key.startswith(("DYLD_", "__XPC_DYLD_", "BASH_FUNC_"))
+        or key in {"ENV", "BASH_ENV", "SHELLOPTS", "BASHOPTS"}
+        for key in cleaned
+    ):
+        raise ConfigError(
+            "Seatbelt environment cannot override the loader or bootstrap shell."
         )
     return cleaned

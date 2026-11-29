@@ -130,6 +130,7 @@ async def test_gt77_enabled_sandbox_never_starts_without_backend(
 ) -> None:
     missing = sandbox.root / "missing-bwrap"
     monkeypatch.setattr("drongo.sandbox.linux.BWRAP", missing)
+    monkeypatch.setattr("drongo.sandbox.macos.SANDBOX_EXEC", missing)
     started = sandbox.root / "upstream.pid"
     sandbox.write_config(sandbox.mock_server_yaml(extra_args=(f"--pid-file={started}",)))
     assert (await sandbox.run_async("lock", "--trust-new")).code == 0
@@ -155,7 +156,10 @@ async def test_gt77_enabled_sandbox_never_starts_without_backend(
     online = await sandbox.run_async("verify")
     assert online.code == EXIT_CONFIG_ERROR and "OS sandbox" in online.out
 
-    patch = f"from pathlib import Path; import drongo.sandbox.linux as linux; linux.BWRAP = Path({str(missing)!r})"
+    patch = (
+        "from pathlib import Path; from drongo.sandbox import linux, macos; "
+        f"linux.BWRAP = macos.SANDBOX_EXEC = Path({str(missing)!r})"
+    )
     direct = await asyncio.to_thread(sandbox.run_patched, patch, "wrap", "--standalone", "mock")
     assert direct.returncode == EXIT_CONFIG_ERROR
     assert "OS sandbox" in direct.stderr
