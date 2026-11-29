@@ -51,6 +51,8 @@ def _encoding_variants(value: str) -> list[str]:
 def redact_secret_values(
     value: Any,
     secrets: Mapping[str, str],
+    *,
+    redact_keys: bool = False,
 ) -> tuple[Any, dict[str, int]]:
     """Replace every secret value and encoding variant inside `value`'s strings.
 
@@ -81,7 +83,7 @@ def redact_secret_values(
                     hits[key_name] = hits.get(key_name, 0) + count
             return out
         if isinstance(item, dict):
-            return {key: walk(child) for key, child in item.items()}
+            return {(walk(key) if redact_keys else key): walk(child) for key, child in item.items()}
         if isinstance(item, list):
             return [walk(child) for child in item]
         return item

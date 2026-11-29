@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import fcntl
 import hashlib
 import hmac
 import json
@@ -10,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -132,3 +135,32 @@ class OAuthTokenStore:
                 os.close(directory)
         except OSError:
             raise CredentialStoreError("Could not delete OAuth credentials.") from None
+
+    @asynccontextmanager
+    async def exclusive(self):
+        """Serialize refresh, login writes and logout across local Drongo processes."""
+        try:
+            directory = self._open_directory()
+            try:
+                fd = os.open(f"{self._name}.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+                             0o600, dir_fd=directory)
+            finally:
+                os.close(directory)
+        except OSError:
+            raise CredentialStoreError("Could not open the OAuth refresh lock.") from None
+        try:
+            details = os.fstat(fd)
+            if not stat.S_ISREG(details.st_mode) or details.st_uid != os.getuid() or stat.S_IMODE(details.st_mode) != 0o600:
+                raise CredentialStoreError("OAuth refresh lock must be owned by this user and mode 0600.")
+            async with asyncio.timeout(30):
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        await asyncio.sleep(0.025)
+            yield
+        except (OSError, TimeoutError):
+            raise CredentialStoreError("OAuth credential lock unavailable.") from None
+        finally:
+            os.close(fd)

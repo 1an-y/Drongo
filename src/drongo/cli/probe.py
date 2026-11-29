@@ -19,7 +19,6 @@ from typing import Any, TextIO
 
 from drongo import __version__
 from drongo.config import (
-    ConfigError,
     ServerConfig,
     build_placeholder_context,
     expand_placeholders,
@@ -238,6 +237,7 @@ def build_remote_endpoint(
     env: Mapping[str, str] | None,
     cwd: Path | None = None,
     resolved_secrets: Mapping[str, str] | None = None,
+    attach_oauth: bool = True,
 ) -> RemoteEndpoint:
     """Prepare the plain-value endpoint the remote transports consume.
 
@@ -246,9 +246,6 @@ def build_remote_endpoint(
     are resolved lazily here — the resolved values only ever live in memory.
     """
     from drongo.integrity import normalize_remote_url
-
-    if server.oauth is not None and server.oauth.enabled:
-        raise ConfigError("OAuth-enabled upstreams require an available OAuth authentication runtime.")
 
     context = build_placeholder_context(cwd=cwd, env=env)
     headers = {
@@ -266,7 +263,7 @@ def build_remote_endpoint(
             context,
             field_name=f"servers.{server.name}.ca_bundle",
         )
-    return RemoteEndpoint(
+    endpoint = RemoteEndpoint(
         url=normalize_remote_url(server.url or ""),
         transport=server.transport,
         headers=headers,
@@ -274,6 +271,12 @@ def build_remote_endpoint(
         ca_bundle=ca_bundle,
         tls_spki_sha256=server.tls_spki_sha256,
     )
+
+    if attach_oauth and server.oauth is not None and server.oauth.enabled:
+        from drongo.cli.auth import authenticated_endpoint
+
+        return authenticated_endpoint(server, endpoint, env)
+    return endpoint
 
 
 async def _probe_remote_server(

@@ -19,6 +19,7 @@ from drongo.cli.approve_cmd import (
     run_approve_watch,
 )
 from drongo.cli.audit import run_audit
+from drongo.cli.auth import run_auth
 from drongo.cli.daemon import (
     run_daemon_reload,
     run_daemon_start,
@@ -393,6 +394,15 @@ def build_parser() -> argparse.ArgumentParser:
         "a missing or blank note is a usage error).",
     )
 
+    auth = subparsers.add_parser("auth", help="Manage upstream OAuth authorization.")
+    auth_sub = auth.add_subparsers(dest="auth_action", required=True)
+    login = auth_sub.add_parser("login", help="Authorize an upstream interactively.")
+    login.add_argument("server", metavar="SERVER_NAME")
+    login.add_argument("--manual", action="store_true", help="Paste an authorization code or callback URL.")
+    auth_sub.add_parser("status", help="Check local OAuth authorization status.")
+    logout = auth_sub.add_parser("logout", help="Clear local OAuth authorization.")
+    logout.add_argument("server", metavar="SERVER_NAME")
+
     subparsers.add_parser(
         "hub",
         help="v0.3 drongod daemon placeholder (not implemented in v0.1).",
@@ -483,6 +493,12 @@ def run_cli(
                     endpoint=args.endpoint,
                 ),
             )
+
+        if args.command == "auth":
+            return asyncio.run(run_auth(
+                drongo_home=drongo_home, env=env, cwd=cwd, action=args.auth_action,
+                name=getattr(args, "server", None), manual=getattr(args, "manual", False),
+            ))
 
         if args.command == "state":
             if args.state_command == "list":

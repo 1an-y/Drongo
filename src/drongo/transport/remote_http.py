@@ -24,7 +24,8 @@ import asyncio
 import hashlib
 import json
 import ssl
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, TextIO
 from urllib.parse import urljoin, urlsplit
@@ -66,6 +67,8 @@ class RemoteEndpoint:
     ca_bundle: str | None = None
     tls_spki_sha256: str | None = None
     connect_timeout_s: float = 10.0
+    oauth_access: Callable[[str | None], Awaitable[str]] | None = field(default=None, repr=False)
+    oauth_redact: Callable[[Any], Any] | None = field(default=None, repr=False)
 
 
 # --------------------------------------------------------------------- TLS pinning
@@ -278,12 +281,14 @@ class RemoteUpstream:
         context = build_ssl_context(ca_bundle=self._endpoint.ca_bundle)
         self._client = httpx.AsyncClient(
             follow_redirects=False,
+            trust_env=self._endpoint.oauth_access is None,
             verify=context,
             timeout=httpx.Timeout(connect=self._endpoint.connect_timeout_s, read=None, write=30.0, pool=10.0),
             headers={name: value for name, value in self._endpoint.headers.items()},
         )
         self._sse_client = httpx.AsyncClient(
             follow_redirects=False,
+            trust_env=self._endpoint.oauth_access is None,
             verify=context,
             timeout=httpx.Timeout(
                 connect=self._endpoint.connect_timeout_s, read=None, write=30.0, pool=10.0
@@ -397,18 +402,45 @@ class RemoteUpstream:
         headers.update(self._endpoint.secrets)
         return headers
 
+    async def _oauth_bearer(self, rejected: str | None) -> str:
+        try:
+            assert self._endpoint.oauth_access is not None
+            return await self._endpoint.oauth_access(rejected)
+        except Exception:
+            raise RemoteTransportError("OAuth authentication failed. Check drongo auth status.") from None
+
+    @asynccontextmanager
+    async def _stream(self, client, method, url, *, headers, content=None, retry_safe=False):
+        if self._endpoint.oauth_access is None:
+            async with client.stream(method, url, headers=headers, content=content) as response:
+                yield response
+            return
+        access = await self._oauth_bearer(None)
+        async with client.stream(method, url, headers={**headers, "Authorization": f"Bearer {access}"},
+                                 content=content) as response:
+            if response.status_code != 401:
+                yield response
+                return
+        refreshed = await self._oauth_bearer(access)
+        if not retry_safe:
+            raise RemoteTransportError("OAuth refreshed after HTTP 401; the original request was not replayed.")
+        async with client.stream(method, url, headers={**headers, "Authorization": f"Bearer {refreshed}"},
+                                 content=content) as response:
+            yield response
+
     async def _post_once(self, raw: bytes) -> None:
         assert self._client is not None
         is_initialize = _is_initialize_request(raw)
         try:
-            async with self._client.stream(
-                "POST",
+            async with self._stream(
+                self._client, "POST",
                 self._post_url,
                 content=raw,
                 headers=self._request_headers(for_sse=False),
+                retry_safe=_is_safe_auth_retry(raw),
             ) as response:
-                self._capture_session_id(response.headers)
                 self._reject_response_status(response, context="POST")
+                self._capture_session_id(response.headers)
                 content_type = response.headers.get("content-type", "")
                 if "text/event-stream" in content_type:
                     await self._consume_sse(response.aiter_lines(), discover=False)
@@ -449,6 +481,14 @@ class RemoteUpstream:
             raise RemoteTransportError(
                 f"upstream frame of {len(raw)} bytes exceeds the {MAX_FRAME_BYTES}-byte cap"
             )
+        if self._endpoint.oauth_redact is not None:
+            try:
+                decoded = json.loads(raw)
+                raw = json.dumps(self._endpoint.oauth_redact(decoded), ensure_ascii=True).encode()
+            except (ValueError, RecursionError):
+                raise RemoteTransportError("Invalid authenticated upstream frame.") from None
+            if len(raw) > MAX_FRAME_BYTES:
+                raise RemoteTransportError("Redacted upstream frame exceeds the size limit.")
         self._incoming.put_nowait(raw)
 
     # -- SSE ---------------------------------------------------------------------
@@ -474,10 +514,10 @@ class RemoteUpstream:
     async def _run_get_channel(self) -> None:
         assert self._sse_client is not None
         try:
-            async with self._sse_client.stream(
-                "GET",
+            async with self._stream(
+                self._sse_client, "GET",
                 self._endpoint.url,
-                headers=self._request_headers(for_sse=True),
+                headers=self._request_headers(for_sse=True), retry_safe=True,
             ) as response:
                 if response.status_code == 405:
                     # The server offers no GET channel: notifications ride on POSTs only.
@@ -498,8 +538,8 @@ class RemoteUpstream:
     async def _run_sse_channel(self, url: str, *, discover_endpoint: bool) -> None:
         assert self._sse_client is not None
         try:
-            async with self._sse_client.stream(
-                "GET", url, headers=self._request_headers(for_sse=True)
+            async with self._stream(
+                self._sse_client, "GET", url, headers=self._request_headers(for_sse=True), retry_safe=True,
             ) as response:
                 self._reject_response_status(response, context="SSE channel")
                 content_type = response.headers.get("content-type", "")
@@ -567,7 +607,7 @@ class RemoteUpstream:
         target = urljoin(self._endpoint.url, data.strip())
         base = urlsplit(self._endpoint.url)
         resolved = urlsplit(target)
-        if (resolved.scheme, resolved.hostname, resolved.port) != (
+        if resolved.username is not None or resolved.fragment or (resolved.scheme, resolved.hostname, resolved.port) != (
             base.scheme,
             base.hostname,
             base.port,
@@ -575,14 +615,10 @@ class RemoteUpstream:
             self._endpoint_ready.set()  # release waiting senders: they must fail
             raise RemoteTransportError(
                 "legacy SSE 'endpoint' event targets a different origin "
-                f"({_safe_origin(resolved)}); refusing (fail-closed)"
+                "or contains unsupported URL components; refusing (fail-closed)"
             )
         self._post_url = target
         self._endpoint_ready.set()
-
-
-def _safe_origin(split: Any) -> str:
-    return f"{split.scheme}://{split.netloc}"
 
 
 def _is_initialize_request(raw: bytes) -> bool:
@@ -591,3 +627,11 @@ def _is_initialize_request(raw: bytes) -> bool:
     except ValueError:
         return False
     return isinstance(parsed, dict) and parsed.get("method") == "initialize"
+
+
+def _is_safe_auth_retry(raw: bytes) -> bool:
+    try:
+        message = parse_jsonrpc_bytes(raw)
+    except Exception:
+        return False
+    return message.method in {"initialize", "tools/list", "ping"}
