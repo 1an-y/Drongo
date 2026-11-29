@@ -66,8 +66,40 @@ jobs:
         run: |
           uv run --locked python - <<'PY'
           import json
+          import subprocess
+          import tempfile
           import time
           from pathlib import Path
+
+          from drongo.config import SandboxConfig
+          from drongo.sandbox.macos import compile_seatbelt
+
+          with tempfile.TemporaryDirectory() as folder:
+              root = Path(folder).resolve()
+              profile = compile_seatbelt(
+                  SandboxConfig(enabled=True), Path('/bin/bash'),
+                  context={'HOME': str(root), 'WORKSPACE': str(root),
+                           'DRONGO_STATE_DIR': str(root / 'state')},
+                  drongo_home=root / 'config', workspace_bound=True,
+              )
+              for label, rule in {
+                  'compiled': '',
+                  'filesystem-read': '(allow file-read* file-test-existence file-map-executable)',
+                  'filesystem-control': '(allow system-fsctl)',
+                  'file-ioctl': '(allow file-ioctl)',
+                  'read-and-control': '(allow file-read* file-test-existence file-map-executable system-fsctl file-ioctl)',
+                  'mac-syscalls': '(allow system-mac-syscall)',
+                  'mach-lookup': '(allow mach-lookup)',
+                  'all-operations': '(allow default)',
+              }.items():
+                  trial = '(version 1)\n(allow default)' if label == 'all-operations' else profile + rule
+                  result = subprocess.run(
+                      ['/usr/bin/sandbox-exec', '-p', trial, '/bin/bash',
+                       '--noprofile', '--norc', '-c', 'exit 0'], cwd=root,
+                      env={'PATH': '/usr/bin:/bin'}, stdin=subprocess.DEVNULL,
+                      capture_output=True, timeout=5, check=False,
+                  )
+                  print(f'Seatbelt synthetic probe {label}: {result.returncode}')
 
           folder = Path.home() / 'Library/Logs/DiagnosticReports'
           for report in sorted(folder.glob('*.ips')):

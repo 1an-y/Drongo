@@ -40,6 +40,7 @@ _DYLD_ROOTS = (
     "/System/Volumes/Preboot/Cryptexes/App/System",
     "/System/Volumes/Preboot/Cryptexes/OS",
     "/private/var/db/dyld",
+    "/private/preboot/Cryptexes/OS",
 )
 _NETWORK_READ = (
     "/private/etc/hosts",
@@ -191,6 +192,8 @@ def compile_seatbelt(
             "(deny default)",
             "(allow process-fork)",
             "(allow sysctl-read)",
+            # libignition opens the root vnode before looking up the shared cache.
+            '(allow file-read-data (literal "/"))',
         ]
         for path in sorted({launcher, binary}):
             rules.append(_path_rule("allow", "process-exec", path, recursive=False))

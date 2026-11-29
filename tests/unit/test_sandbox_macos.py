@@ -101,6 +101,7 @@ def test_seatbelt_compiles_precise_grants_and_protection(tmp_path):
     for path in macos._DYLD_ROOTS:
         assert f'(allow file-read* file-test-existence file-map-executable (literal "{path}")' in profile
     assert '(allow file-read-metadata file-test-existence (literal "/System/Volumes/Preboot"))' in profile
+    assert '(allow file-read-data (literal "/"))' in profile
     assert "network-outbound" not in profile
     assert "M24_SECRET_NAME" not in profile
     assert '(allow process-exec (literal "/"))' not in profile
