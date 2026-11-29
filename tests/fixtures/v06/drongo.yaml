@@ -1,0 +1,58 @@
+schema_version: '0.1'
+defaults:
+  profile: default
+  on_unknown_tool: deny
+  on_drift: block
+  on_list_changed: reverify
+  probe_timeout_ms: 5000
+  approval_timeout_ms: 10000
+  max_lease_ttl_ms: 60000
+  audit_log: ${DRONGO_STATE_DIR}/audit.jsonl
+servers:
+  mock:
+    command: ${HOME}/python
+    args:
+    - ${HOME}/mock_mcp.py
+    env_allowlist:
+    - PATH
+    sandbox:
+      enabled: true
+      network: none
+      ro_paths:
+      - ${HOME}/mock_mcp.py
+    integrity:
+      guarantee: dev_unpinned
+  web:
+    transport: streamable_http
+    url: https://127.0.0.1:43493/mcp
+    integrity:
+      guarantee: dev_unpinned
+    ca_bundle: ${HOME}/remote_test_cert.pem
+    tls_spki_sha256: sha256:6fb9e697a2c817eb8c9be5240aefc2928962bb04310f53091accd937bbec485d
+    oauth:
+      enabled: true
+      issuer: https://127.0.0.1:43493
+      client_id: env:GT99_CLIENT
+      scopes:
+      - mcp
+profiles:
+  default:
+    servers:
+    - mock
+    - web
+    allow:
+    - mock.read_file
+    deny: []
+    param_rules:
+    - name: read_workspace
+      tool: mock.read_file
+      argument: path
+      operator: path_under
+      value: ${WORKSPACE}
+      on_failure: deny
+    require_approval:
+    - web.remote_write
+daemon:
+  http:
+    enabled: true
+    bind_port: 14999

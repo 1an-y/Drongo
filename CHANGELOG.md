@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.0.0]
+
+- **M31.** Froze the 1.x contract for configuration, integrity locks, the SQLite v3 ledger, CLI and JSON-RPC, client sync, OAuth, SSE replay and OS sandboxes. The deprecated `hub` invocation retains its successful exit and points to `daemon`. It is hidden from public help.
+- **M32.** Added GT-99 for reading the v0.6.0 lock, encrypted credentials, execution history, timed lease and replay cursor without a relock, and GT-100 for the public command tree, CLI exit codes and JSON output, JSON-RPC error codes and workspace policy.
+
 ## [0.6.0]
 
 - **M27.** Added remote OAuth configuration bound into L1, authenticated private credential storage, and a transactional SQLite v3 upgrade with a bounded SSE event table.
@@ -51,6 +56,7 @@
 - Client import with secret references and redacted integrity and sync plans. `sync` defaults to all enabled clients and reports launch fields it clears during explicit adoption.
 - Apache-2.0 packaging, Linux and macOS CI on Python 3.12 and 3.13, isolated wheel smoke tests, and Trusted Publishing workflows for TestPyPI and PyPI.
 
+[1.0.0]: https://github.com/1an-y/Drongo/compare/v0.6.0...v1.0.0
 [0.6.0]: https://github.com/1an-y/Drongo/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/1an-y/Drongo/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/1an-y/Drongo/compare/v0.3.0...v0.4.0

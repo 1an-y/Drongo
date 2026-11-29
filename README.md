@@ -8,7 +8,18 @@
 
 **Unify · Verify · Protect**
 
-Drongo is a declarative Model Context Protocol (MCP) control plane and runtime security gateway. Define your upstream servers once, sync their proxy entries across supported clients, and enforce the same tool policy when each client calls them. v0.2 adds stateful governance on top of that static policy: tools can require a one-shot human approval, non-idempotent calls survive a crash without blind retries, and injected secrets are masked on their way out. Drongo supports stdio and remote HTTP/SSE upstreams on Linux and macOS with Python 3.12 or later.
+Drongo is a declarative Model Context Protocol (MCP) control plane and runtime security gateway. Define your upstream servers once, sync their proxy entries across supported clients, and enforce the same tool policy when each client calls them. Drongo 1.0 freezes the configuration, lockfile, state ledger, CLI and protocol contracts for the 1.x series. Existing v0.5.0 and v0.6.0 configurations and locks carry forward without a mandatory relock. See the [1.0 contract](docs/SPEC-v1.0.0.md).
+
+| Capability | Drongo 1.0 support |
+| --- | --- |
+| Upstreams | Local stdio, remote Streamable HTTP and legacy SSE |
+| Integrity | RFC 8785 launch and tool hashes, declared supply-chain guarantees, remote TLS evidence, protocol and capability validation |
+| Governance | Default-deny tool and parameter policies, workspace restrictions, approval leases, durable execution history and the `UNKNOWN` recovery gate |
+| Daemon and discovery | Same-user Unix sockets, authenticated loopback HTTP, four pool isolation modes and policy-filtered progressive tool discovery |
+| Remote authentication and recovery | OAuth PKCE loopback and manual login, single-flight refresh, upstream SSE resume and bounded downstream replay persisted in SQLite |
+| Process confinement | Opt-in Linux bubblewrap and macOS Seatbelt for local stdio, with fail-closed startup and `drongo doctor` diagnostics |
+| Client adapters | Codex, Claude Code, VS Code, OpenCode, Antigravity, ZCode, Qoder and Hermes, with ownership checks and journaled rollback. Pi remains disabled pending a verified extension schema |
+| Runtime support | Python 3.12 or later. The release matrix covers Linux and macOS on Python 3.12 and 3.13 |
 
 ## Quick start
 
@@ -194,7 +205,7 @@ Drongo supports stdio and loopback HTTP endpoint entries for Codex, Claude Code,
 - **Progressive discovery.** Set `discovery_mode: progressive` on the Profile and explicitly allow `drongo.*` or the individual discovery tools. The client sees the permitted search and describe tools. Drongo still verifies all upstream tool definitions and capabilities. `drongo tokens` compares the eager and progressive definition budgets.
 - **HTTP endpoint sync.** Enable `daemon.http`, then pass the loopback origin to `drongo sync --endpoint` or `drongo plan --endpoint`. The generated entries carry the daemon address and any required transport type. Configure the Bearer token from `${DRONGO_STATE_DIR}/drongod.token` separately in the client. Sync leaves the plaintext token out of client configuration and plan output.
 
-## OAuth authorization and SSE recovery (v0.6.0)
+## OAuth authorization and SSE recovery
 
 Add an `oauth` block to a remote `streamable_http` or `sse` server. Use the issuer's HTTPS identifier, an `env:` reference for the registered client ID, and the scopes required by that MCP server. Public clients use PKCE `S256`. Confidential clients can also set `client_secret` to an `env:` reference. OAuth owns the upstream `Authorization` header.
 
@@ -216,7 +227,7 @@ drongo auth login remote-example
 
 Streamable HTTP reconnects to a resumable upstream SSE stream with `Last-Event-ID`. Downstream loopback HTTP retains redacted events in `state.db` for up to five minutes, subject to the configured release limits of 1024 events and 16 MiB of payloads. After a daemon restart, use the current Bearer token to recover historical events from the original session and initialize a new session for new calls. See the [v0.6.0 specification](docs/SPEC-v0.6.0.md).
 
-## OS process sandbox (v0.5.0)
+## OS process sandbox
 
 Enable `sandbox` on a local stdio server to confine the probe and live process, including daemon-pooled launches. Linux uses the system `bubblewrap` with PID, mount and network namespaces. macOS uses `/usr/bin/sandbox-exec` with a default-deny Seatbelt profile. An enabled sandbox fails closed when the backend is unavailable or the policy cannot be applied. Set `defaults.require_sandbox: true` to require an explicit sandbox on every local stdio server.
 
@@ -257,12 +268,14 @@ drongo doctor
 - Client sync uses atomic replacement per file and a recovery journal across files. Other applications can still edit those files independently.
 - An approval is not a semantic review: it confirms the tool, the verified definition, and the exact arguments once. It does **not** judge whether the call is a good idea, and an approved call that has been sent cannot be recalled.
 - Crash recovery is conservative, not exactly-once: a call that died between the ledger write and the upstream write is blocked as `UNKNOWN` even if it never executed, and resolving it cannot undo a side effect that did happen.
+- The SPKI pin is checked during a separate TLS preflight handshake. HTTP connections independently validate the CA and hostname. Pin coverage ends at the preflight handshake.
 - A remote upstream can silently change its code while keeping the same TLS identity and tool schema. The integrity lock verifies the channel evidence and tool definitions it can observe.
 - SSE replay covers retained events within the original authenticated stream. An expired or unavailable cursor requires recovery at the client. Reconnection does not resend a tool call or clear an unresolved `UNKNOWN` record. Local OAuth logout clears Drongo credentials. Provider-side revocation follows the issuer’s own controls.
 - Egress redaction matches the injected secret values and common encodings exactly. It does **not** catch split values, custom encodings, or credentials Drongo never held, and it does not constrain what an upstream sends directly to the network.
 
 ## Documentation
 
+- [Drongo 1.0 stable contract](docs/SPEC-v1.0.0.md) and [release readiness checklist](docs/V1_READINESS.md)
 - [Technical specification](docs/SPEC-v0.1.md), [v0.2 increment](docs/SPEC-v0.2.md), [v0.3 increment](docs/SPEC-v0.3.md), [v0.4 increment](docs/SPEC-v0.4.md), [v0.5 increment](docs/SPEC-v0.5.md), and [v0.6 increment](docs/SPEC-v0.6.0.md)
 - [Architecture](docs/ARCHITECTURE.md) and [threat model](docs/THREAT_MODEL.md)
 - [Acceptance tests](docs/ACCEPTANCE_TESTS.md)

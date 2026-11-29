@@ -1,0 +1,58 @@
+{
+  "schema_version": "0.1",
+  "servers": {
+    "mock": {
+      "estimated_tool_def_tokens": 39,
+      "l1_launch_hash": "sha256:efeed0acc928e55416536709280894c9e9f1b06c704a7ee89ca98bcf1ec50f24",
+      "l2": {
+        "guarantee": "dev_unpinned"
+      },
+      "l3_tools": {
+        "read_file": "sha256:a5b375405a486b4b36578f719ce952961e65881531b74518beb4681ed1204387"
+      },
+      "l4_capabilities": {
+        "capabilities": {
+          "logging": {},
+          "tools": {
+            "listChanged": true
+          }
+        },
+        "protocolVersion": "2025-11-25",
+        "tools_manifest_sha256": "sha256:7fcc2b3ced649cf3dacf464ca9502981e21c7d46c125f446ce4bf4eef59e353e"
+      },
+      "static_warnings": [],
+      "tool_def_jcs_bytes": {
+        "read_file": 156
+      }
+    },
+    "web": {
+      "estimated_tool_def_tokens": 30,
+      "l1_launch_hash": "sha256:9f6a63b592fb7184c2edfeccd3b1995375dc01c31d460e198ddaa4c33a23fe5b",
+      "l2": {
+        "ca_bundle_sha256": "sha256:9625ead0a8bdd494a870989dafb78069f4813a458e4c1c6ba986ad3c42788515",
+        "guarantee": "dev_unpinned",
+        "server_info": {
+          "name": "remote-test-mcp",
+          "version": "3.1.4"
+        },
+        "tls_spki_sha256": "sha256:6fb9e697a2c817eb8c9be5240aefc2928962bb04310f53091accd937bbec485d"
+      },
+      "l3_tools": {
+        "remote_write": "sha256:a4de43651fb322751c58e8c1342f07d937e79b2785ef69b0ecd1c852a6345f22"
+      },
+      "l4_capabilities": {
+        "capabilities": {
+          "tools": {
+            "listChanged": true
+          }
+        },
+        "protocolVersion": "2025-11-25",
+        "tools_manifest_sha256": "sha256:a969ad782394089eac036771d2ba751d26a89035d653983a34409cc39c3da122"
+      },
+      "static_warnings": [],
+      "tool_def_jcs_bytes": {
+        "remote_write": 120
+      }
+    }
+  }
+}
