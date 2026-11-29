@@ -172,10 +172,6 @@ def make_adapter(client: ClientConfig) -> ClientAdapter:
     from drongo.sync.adapters.hermes_yaml import HermesYamlAdapter
     from drongo.sync.adapters.json_clients import MCP_JSON_LAYOUTS, NativeJsonAdapter
 
-    if client.adapter == "pi":
-        raise SyncValidationError(
-            "Pi MCP is disabled: no installed extension schema has been verified."
-        )
     if client.adapter == HermesYamlAdapter.name:
         return HermesYamlAdapter()
     if client.adapter in MCP_JSON_LAYOUTS:

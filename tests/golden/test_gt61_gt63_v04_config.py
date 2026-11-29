@@ -92,6 +92,7 @@ def test_gt63_v03_defaults_and_new_client_adapter_names(tmp_path: Path):
     assert config.schema_version == "0.1"
     assert config.defaults.max_lease_ttl_ms == 3600000
     assert not config.profiles["default"].param_rules
+    assert config.clients["pi"].enabled is False
     workspace = tmp_path / ".drongo.yaml"
     workspace.write_text('schema_version: "0.1"\n')
     assert not load_workspace_config(workspace).extra_param_rules

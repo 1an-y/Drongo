@@ -17,7 +17,7 @@ LAYOUTS = {
     "zcode": ("mcp", "servers"),
     "pi": ("mcpServers",),
 }
-SUPPORTED = tuple(name for name in LAYOUTS if name != "pi")
+SUPPORTED = tuple(LAYOUTS)
 ENDPOINT = "http://127.0.0.1:43450"
 SECRET = "m20-fixture-credential-never-in-output"
 
@@ -187,21 +187,34 @@ def test_gt73_import_native_transports_and_redact(sandbox, name):
     assert path.read_bytes() == original
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_gt70_gt73_pi_has_no_verified_transport(sandbox, enabled):
-    path = _configure(sandbox, ["pi"], enabled=enabled)["pi"]
-    _write(path, "pi", {"unverified": {"unrecognized": "preserve exactly"}})
+def test_gt120_pi_disabled_is_untouched(sandbox):
+    path = _configure(sandbox, ["pi"], enabled=False)["pi"]
+    _write(path, "pi", {"unmanaged": {"command": "preserve"}})
     before = path.read_bytes()
-    result = sandbox.run("sync", "--all", "--endpoint", ENDPOINT)
-    if enabled:
-        assert result.code != 0 and "Pi MCP is disabled" in result.err
-    else:
-        assert result.code == 0, result.err
-    for command in (("sync", "--client", "pi"), ("import", "--client", "pi", "--write")):
-        denied = sandbox.run(*command)
-        assert denied.code != 0 and "disabled" in denied.err
+    assert sandbox.run("sync", "--all", "--endpoint", ENDPOINT).code == 0
+    denied = sandbox.run("sync", "--client", "pi")
+    assert denied.code != 0 and "disabled" in denied.err
     assert path.read_bytes() == before
     assert sandbox.sync_state() == {}
+
+
+def test_gt120_pi_batch_plan_dry_run_adopt_and_rollback(sandbox):
+    paths = _configure(sandbox, ["pi", "opencode"])
+    _write(paths["pi"], "pi", {"mock": {"command": "external", "env": {"TOKEN": SECRET}}})
+    _write(paths["opencode"], "opencode", {})
+    before = {name: path.read_bytes() for name, path in paths.items()}
+    planned = sandbox.run("plan", "--json")
+    assert "pi" in planned.out and SECRET not in planned.out + planned.err
+    dry = sandbox.run("sync", "--all", "--dry-run", "--adopt")
+    assert dry.code == 0, dry.err
+    assert SECRET not in dry.out + dry.err
+    assert {name: path.read_bytes() for name, path in paths.items()} == before
+    applied = sandbox.run("sync", "--all", "--adopt")
+    assert applied.code == 0, applied.err
+    assert _entries(paths["pi"], "pi")["mock"] == {"command": "drongo", "args": ["wrap", "mock"]}
+    rolled_back = sandbox.run("sync", "--rollback")
+    assert rolled_back.code == 0, rolled_back.err
+    assert {name: path.read_bytes() for name, path in paths.items()} == before
 
 
 def test_gt70_zcode_creates_missing_nested_mapping(sandbox):

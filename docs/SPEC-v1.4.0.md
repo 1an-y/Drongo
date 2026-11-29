@@ -1,0 +1,27 @@
+# Drongo v1.4.0 增量契约
+
+继承 v1.0.0 稳定契约与 v1.1.0–v1.3.0 增量契约。保留十一模块 DAG、四项运行时依赖、CLI 退出码、JSON-RPC 错误码与 SQLite Schema v3。省略本版启动选项时，历史 L1、L2、L3 与锁文件保持有效。
+
+## M42 · 离线策略测试与 Pi
+
+`drongo policy test` 要求 `--server`、`--method` 和 `--target`。方法为 `tools/call`、`resources/read`、`prompts/get`，目标分别为工具名、资源 URI 和提示词名。`--workspace` 指定现有目录，默认使用当前目录。配置与工作区信任上限以只读方式加载。`--args-json` 接收一个 JSON 对象，默认 `{}`，资源读取仅接受空对象。
+
+工具与目标分别走运行时使用的纯策略裁决函数。输出含裁决、理由、匹配规则和失败断言名。资源和提示词断言失败时裁决为 `DENY`。有效请求的三种裁决均返回 `0`，配置或输入错误返回 `3`。`--json` 输出一个对象。模拟涵盖配置策略层，实际派发另受锁、会话、上游能力、应急状态及账本约束。命令不启动上游，不打开账本，也不联网。
+
+`--response-json` 提供模拟结果值。对照先应用内置凭据、常见编码及敏感路径过滤，再应用根级和服务级追加规则。两个预览都经过内置脱敏，输出标明是否发生遮罩。请使用合成样本，命令行参数和仅匹配追加规则的对照值可见。只有提供结果样本时才解析该服务的环境密钥引用。
+
+`clients.<name>.adapter: pi` 对应 `pi-mcp-adapter` 扩展读取的 `${HOME}/.pi/agent/mcp-adapter.json`。若使用 `PI_CODING_AGENT_DIR`，在 `config_path` 指定实际路径。文件为严格 JSON，条目位于 `mcpServers`。stdio 条目使用 `command` 和 `args`，HTTP 条目使用 `url`。与其他客户端共享计划、批量同步、采纳、CAS、备份、恢复与回滚。显式配置 `enabled: true` 后才参与同步，`drongo init` 不启用 Pi。Pi 0.87.1 需要安装该扩展。v0.4 对 Pi 的禁用分支由本节替代。
+
+## M43 · Linux Seccomp
+
+`sandbox.seccomp` 可选，包含 `profile: default|strict` 及可选 `deny_syscalls`。仅支持已启用的 Linux bubblewrap 沙箱。系统调用名称按支持的原生 ABI 检查，使用经典 BPF 与 `bwrap --seccomp FD` 加载。未知名称、未知 ABI 或加载失败返回 `3`。工作区 `extra_sandbox_seccomp.<server>` 只能提高档位并追加拒绝，配置仅允许用于工作区绑定服务。有效策略参与池键，服务配置参与 L1。`doctor` 实际探测配置后的 filter 能否加载。
+
+## M44 · 网络出口白名单
+
+本地 Linux 沙箱使用 `sandbox.egress_allowlist`，远程服务使用 `servers.<name>.egress_allowlist`。规则为精确 ASCII 域名、`*.example.com` 形式的子域或 IPv4/IPv6 CIDR。工作区 `extra_egress_allowlist.<server>` 以交集收紧。配置无效返回 `3`。服务配置参与 L1，有效策略参与池键。
+
+远程 HTTP 与 SSE 所有建连路径、重定向及 SSE 提供的后续地址均须检查主机及解析 IP。连接使用已检查的数值地址，TLS SNI、主机名校验与 SPKI 检查保留原有语义。沙箱采用隔离网络命名空间，出站连接经受控转发器。拒绝与检查异常都不建立被拒连接。网络策略拒绝映射为 `-32003`，审计不写请求凭据和目标值。
+
+## M45 · 发布候选
+
+GT-119–GT-124 分别覆盖离线模拟、Pi、独立 Seccomp、独立出口白名单、联动和 v1.3.0 升级。发布候选须通过依赖门禁、Python 3.12/3.13 各两次全量测试、构建归档检查和隔离 wheel CLI 冒烟。

@@ -96,7 +96,13 @@ profiles:
     allow: []
     deny: []
 
-clients: {}
+clients:
+  pi:
+    enabled: false
+    adapter: pi
+    config_path:
+      linux: "${HOME}/.pi/agent/mcp-adapter.json"
+      darwin: "${HOME}/.pi/agent/mcp-adapter.json"
 """
 
 

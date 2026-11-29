@@ -101,9 +101,11 @@ def trust_workspace(
 def lookup_trusted_workspace_profile(
     state_dir: Path,
     workspace_dir: Path,
+    *,
+    read_only: bool = False,
 ) -> str | None:
     """Return max_profile using longest directory-component prefix match via is_relative_to."""
-    store = _load_private_json(state_dir, TRUSTED_WORKSPACES_FILENAME)
+    store = _load_private_json(state_dir, TRUSTED_WORKSPACES_FILENAME, read_only=read_only)
     if not store:
         return None
     workspaces = store.get("workspaces")

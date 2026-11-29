@@ -250,9 +250,16 @@ class PolicyEngine:
 def evaluate_target(effective: EffectivePolicy, method: str, server: str, params: object,
                     workspace: str) -> tuple[DecisionAction, str | None, tuple[TargetRule, ...]]:
     """Return the decision, canonical identity and matched rule material."""
+    action, target, rules, _ = evaluate_target_details(effective, method, server, params, workspace)
+    return action, target, rules
+
+
+def evaluate_target_details(effective: EffectivePolicy, method: str, server: str, params: object,
+                            workspace: str) -> tuple[DecisionAction, str | None, tuple[TargetRule, ...], tuple[str, ...]]:
+    """Return policy results including the names of failing assertions."""
     operands = target_operands(method, server, params)
     if operands is None or server not in effective.effective_servers:
-        return DecisionAction.DENY, None, ()
+        return DecisionAction.DENY, None, (), ()
     target, values = operands
     resource = method == "resources/read"
     field = "resource_rules" if resource else "prompt_rules"
@@ -265,12 +272,14 @@ def evaluate_target(effective: EffectivePolicy, method: str, server: str, params
             caps.append(getattr(profile, field))
     matched = [matching_rules(rules, server, target) for rules in caps]
     if not matched or not all(matched):
-        return DecisionAction.DENY, target, ()
+        return DecisionAction.DENY, target, (), ()
     rules = tuple(rule for layer in matched for rule in layer) + matching_rules(extra, server, target)
-    if any(rule.decision == "DENY" or any(
-        assertion(check, values, workspace) is not True for check in rule.assertions
-    ) for rule in rules):
-        return DecisionAction.DENY, target, rules
+    failures = tuple(dict.fromkeys(
+        check.name for rule in rules for check in rule.assertions
+        if assertion(check, values, workspace) is not True
+    ))
+    if failures or any(rule.decision == "DENY" for rule in rules):
+        return DecisionAction.DENY, target, rules, failures
     if any(rule.decision == "REQUIRE_APPROVAL" for rule in rules):
-        return DecisionAction.REQUIRE_APPROVAL, target, rules
-    return DecisionAction.ALLOW, target, rules
+        return DecisionAction.REQUIRE_APPROVAL, target, rules, failures
+    return DecisionAction.ALLOW, target, rules, failures

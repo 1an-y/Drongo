@@ -30,6 +30,7 @@ from drongo.cli.doctor import run_doctor
 from drongo.cli.import_cmd import run_import
 from drongo.cli.lock import run_lock
 from drongo.cli.plan import run_plan
+from drongo.cli.policy_cmd import add_policy_command, run_policy_test
 from drongo.cli.probe import ProbeFailureError
 from drongo.cli.servers import run_trust_server
 from drongo.cli.state_cmd import run_state_list, run_state_resolve
@@ -183,6 +184,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Profile used for the pruned estimate (default: current effective profile).",
     )
+
+    add_policy_command(subparsers)
 
     wrap_parser = subparsers.add_parser(
         "wrap",
@@ -463,6 +466,9 @@ def run_cli(
     state_dir = resolve_drongo_state_dir(env)
 
     try:
+        if args.command == "policy":
+            return run_policy_test(args, drongo_home=drongo_home, state_dir=state_dir, env=env, cwd=cwd)
+
         if args.command == "init":
             config_path = init_config(drongo_home, force=bool(args.force))
             print(f"Initialized Drongo configuration at {config_path}")

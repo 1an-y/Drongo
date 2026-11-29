@@ -227,7 +227,11 @@ MCP_JSON_LAYOUTS = {
     "antigravity": (("mcpServers",), None, None),
     "zcode": (("mcp", "servers"), "stdio", "http"),
     "qoder": (("mcpServers",), "stdio", "http"),
+    "pi": (("mcpServers",), None, None),
 }
+
+_PI_AUTH = {"socket", "auth", "bearerToken", "bearerTokenEnv", "bearerTokenStore",
+            "requestHeadersCommand"}
 
 
 class NativeJsonAdapter(JsonClientAdapter):
@@ -243,6 +247,8 @@ class NativeJsonAdapter(JsonClientAdapter):
         if name == "opencode":
             self.allow_comments = True
             self.allow_trailing_comma = True
+        if name == "pi":
+            self.managed_keys = self.managed_keys | _PI_AUTH | {"protocolVersion"}
 
     def declared_entry(
         self, server: str, env_vars: Sequence[str] = (), *, url: str | None = None,
@@ -286,6 +292,15 @@ class NativeJsonAdapter(JsonClientAdapter):
                 entry["url"] = entry["serverUrl"]
             if entry.get("type") == "sse":
                 raise SyncValidationError("Antigravity does not support legacy MCP SSE entries.")
+        elif self.name == "pi":
+            if _PI_AUTH & entry.keys():
+                raise SyncValidationError("Pi socket or adapter-specific authentication cannot be imported.")
+            for values in (entry.get("env"), entry.get("headers")):
+                if isinstance(values, dict) and any(
+                    isinstance(value, str) and (value.startswith(("!", "$env:")) or "${" in value)
+                    for value in values.values()
+                ):
+                    raise SyncValidationError("Pi interpolated or command-based credentials cannot be imported.")
         elif self.name == "qoder":
             if "qoder_url" in entry:
                 raise SyncValidationError("Qoder managed gateway entries cannot be imported.")

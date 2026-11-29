@@ -147,3 +147,7 @@ CLI 读取 JSONL 审计流并将 UNKNOWN 数从 SQLite 单独读取。daemon 的
 ## v1.3.0 资源限制与出口脱敏
 
 `config` 解析服务级 `sandbox.resources` 和工作区收紧。`integrity` 将声明的配额纳入 L1，`runtime` 池键区分有效配额。`process` 维护 Linux 受委派 cgroup 与子进程 `rlimit`，`sandbox` 继续负责编译隔离挂载与命名空间。自定义出口规则在内置脱敏后应用。持久化的审计和 SSE 使用处理后的数据，保持 `storage` 的标准库边界。见 [v1.3.0 增量契约](SPEC-v1.3.0.md)。
+
+## v1.4.0 增量边界
+
+`cli` 读取离线策略测试所需的配置和信任上限，裁决仍由纯 `policy` 完成，样本过滤复用运行时脱敏。Pi 扩展配置复用 `sync` 的严格 JSON 编辑器与事务。Linux `sandbox` 编译 Seccomp BPF，`process` 保持对进程生命周期的所有权。远程 `transport` 和本地沙箱转发器在建立实际连接的边界执行出口策略。详见 [v1.4.0 增量契约](SPEC-v1.4.0.md) 与 [ADR-018](adr/ADR-018-seccomp-egress-allowlist-and-policy-test.md)。

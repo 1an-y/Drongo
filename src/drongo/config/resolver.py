@@ -55,6 +55,7 @@ def resolve_effective_policy(
     cwd: Path | None = None,
     cli_profile: str | None = None,
     env: Mapping[str, str] | None = None,
+    read_only: bool = False,
 ) -> ResolvedEffectiveConfig:
     """Resolve the user cap, the optional workspace profile and the workspace's extra
     restrictions with strict precedence (SPEC-v0.2 §3.3)."""
@@ -74,7 +75,7 @@ def resolve_effective_policy(
         user_source = "env:DRONGO_PROFILE"
         _require_defined_profile(config, user_profile_name, source=user_source)
     else:
-        trusted_profile = lookup_trusted_workspace_profile(state_dir, workspace_dir)
+        trusted_profile = lookup_trusted_workspace_profile(state_dir, workspace_dir, read_only=read_only)
         if trusted_profile is not None:
             user_profile_name = trusted_profile
             user_source = "trusted-workspaces.json"
