@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from drongo.config.errors import ConfigError
 from drongo.config.paths import expand_placeholders
 from drongo.policy import EffectivePolicy, ProfilePolicy
 from drongo.policy.parameters import ParamRule
@@ -28,6 +29,7 @@ class DefaultsConfig:
     audit_log_raw: str
     audit_log: Path
     max_lease_ttl_ms: int = DEFAULT_MAX_LEASE_TTL_MS
+    require_sandbox: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +38,16 @@ class IntegrityConfig:
     package_manager: str | None = None
     oci_digest: str | None = None
     binary_digests: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class SandboxConfig:
+    enabled: bool = False
+    network: str = "none"
+    ro_paths: tuple[str, ...] = ()
+    rw_paths: tuple[str, ...] = ()
+    deny_paths: tuple[str, ...] = ()
+    env_passthrough: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,10 +68,16 @@ class ServerConfig:
     tls_spki_sha256: str | None = None
     ca_bundle: str | None = None
     allow_insecure_http: bool = False
+    sandbox: SandboxConfig | None = None
 
     @property
     def is_remote(self) -> bool:
         return self.transport in REMOTE_TRANSPORTS
+
+    def require_unsandboxed_launch(self) -> None:
+        """Block existing launch paths until they can enforce the sandbox contract."""
+        if self.sandbox is not None and self.sandbox.enabled:
+            raise ConfigError(f"Server '{self.name}' requires an OS sandbox; no backend is available.")
 
     def expand_command(self, context: Mapping[str, str]) -> str:
         return expand_placeholders(

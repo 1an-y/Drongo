@@ -1,0 +1,29 @@
+schema_version: "0.1"
+defaults:
+  profile: default
+  on_unknown_tool: deny
+  on_drift: block
+  on_list_changed: reverify
+  probe_timeout_ms: 5000
+  approval_timeout_ms: 10000
+  max_lease_ttl_ms: 60000
+  audit_log: "${DRONGO_STATE_DIR}/audit.jsonl"
+servers:
+  mock:
+    command: "${HOME}/python"
+    args: ["${HOME}/mock_mcp.py"]
+    env_allowlist: [PATH]
+    integrity:
+      guarantee: dev_unpinned
+profiles:
+  default:
+    servers: [mock]
+    allow: ["mock.read_file"]
+    deny: []
+    param_rules:
+      - name: read_workspace
+        tool: mock.read_file
+        argument: path
+        operator: path_under
+        value: "${WORKSPACE}"
+        on_failure: deny

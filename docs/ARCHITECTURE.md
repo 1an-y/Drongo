@@ -121,3 +121,9 @@ runtime   sync   transport  process
 配置负责规则解码，policy 负责纯函数收紧，runtime 串接既有治理，storage 管理租约事务，sync 适配已核实客户端结构。
 
 契约见 [v0.4 增量规格](SPEC-v0.4.md)。
+
+## v0.5 增量
+
+M22 由 `config` 解码沙箱声明，`integrity` 将规范化声明纳入 L1。现有线上入口在沙箱启用而后端未交付时拒绝启动。后续由 `sandbox` 消费配置与标准库，`process` 消费沙箱后端。调度和隔离池仍由既有运行层与 CLI 负责。参数策略继续零 I/O，实际文件系统与进程边界归 OS 后端。
+
+契约见 [v0.5 增量规格](SPEC-v0.5.md)。

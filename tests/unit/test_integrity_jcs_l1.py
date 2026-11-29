@@ -252,3 +252,58 @@ def test_l1_hash_is_byte_identical_across_two_platform_environments(tmp_path: Pa
     mac_hash = compute_l1_launch_hash(load_config(config_path, env=mac_env).servers["filesystem"])
     linux_hash = compute_l1_launch_hash(load_config(config_path, env=linux_env).servers["filesystem"])
     assert mac_hash.encode("ascii") == linux_hash.encode("ascii")
+
+
+def test_l1_sandbox_normalizes_defaults_sets_and_raw_placeholders(tmp_path: Path) -> None:
+    first = {
+        "enabled": True,
+        "ro_paths": ["${WORKSPACE}", "${HOME}/runtime", "${WORKSPACE}"],
+        "rw_paths": ["/output", "/output"],
+        "deny_paths": ["${DRONGO_STATE_DIR}", "${HOME}/.ssh", "${DRONGO_STATE_DIR}"],
+        "env_passthrough": ["Z", "A", "A"],
+    }
+    expected = {
+        "enabled": True,
+        "network": "none",
+        "ro_paths": ["${HOME}/runtime", "${WORKSPACE}"],
+        "rw_paths": ["/output"],
+        "deny_paths": ["${DRONGO_STATE_DIR}", "${HOME}/.ssh"],
+        "env_passthrough": ["A", "Z"],
+    }
+    local_env = {"HOME": "/home/first", "A": "first-value", "GITHUB_PAT": "first-secret"}
+    other_env = {"HOME": "/Users/second", "A": "second-value", "GITHUB_PAT": "second-secret"}
+    server = _load(tmp_path, _server(sandbox=first), env=local_env)
+    other = _load(
+        tmp_path, _server(sandbox=expected), env=other_env, cwd=tmp_path / "other"
+    )
+    payload = build_l1_launch_payload(server)
+    assert payload["sandbox"] == expected
+    assert set(payload) == {*L1_PAYLOAD_FIELDS, "sandbox"}
+    assert compute_l1_launch_hash(server) == compute_l1_launch_hash(other)
+    assert compute_l1_launch_hash(server) == jcs_sha256(payload)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"enabled": True},
+        {"network": "outbound"},
+        {"ro_paths": ["/runtime"]},
+        {"rw_paths": ["/output"]},
+        {"deny_paths": ["${HOME}/private"]},
+        {"env_passthrough": ["NODE_ENV"]},
+    ],
+)
+def test_each_sandbox_l1_field_changes_hash(tmp_path: Path, changes: dict) -> None:
+    server = _load(tmp_path, _server(sandbox={}))
+    modified = _load(tmp_path, _server(sandbox=changes))
+    assert compute_l1_launch_hash(server) != compute_l1_launch_hash(modified)
+
+
+def test_l1_distinguishes_explicitly_disabled_sandbox_from_omission(tmp_path: Path) -> None:
+    omitted = _load(tmp_path, _server())
+    empty = _load(tmp_path, _server(sandbox={}))
+    disabled = _load(tmp_path, _server(sandbox={"enabled": False, "network": "none"}))
+    assert "sandbox" not in build_l1_launch_payload(omitted)
+    assert compute_l1_launch_hash(omitted) != compute_l1_launch_hash(empty)
+    assert compute_l1_launch_hash(empty) == compute_l1_launch_hash(disabled)

@@ -382,6 +382,7 @@ async def _probe_stdio_server(
     cwd: Path | None = None,
     timeout_ms: int,
 ) -> ProbeResult:
+    server.require_unsandboxed_launch()
     context = build_placeholder_context(cwd=cwd, env=env)
     command = server.expand_command(context)
     args = server.expand_args(context)

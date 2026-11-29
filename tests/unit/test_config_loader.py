@@ -287,3 +287,43 @@ def test_workspace_config_takes_extra_require_approval_but_no_grant_field(tmp_pa
     path.write_text('schema_version: "0.1"\nextra_require_approval: "filesystem.*"\n', encoding="utf-8")
     with pytest.raises(ConfigError, match="extra_require_approval"):
         load_workspace_config(path)
+
+
+@pytest.mark.parametrize(
+    "mapping",
+    [
+        'sandbox: null',
+        'sandbox: []',
+        'sandbox: {enabled: "true"}',
+        'sandbox: {network: null}',
+        'sandbox: {unexpected: true}',
+        'sandbox: {ro_paths: [""]}',
+        'sandbox: {ro_paths: ["relative"]}',
+        'sandbox: {ro_paths: ["//ambiguous/root"]}',
+        'sandbox: {ro_paths: ["/tmp/../outside"]}',
+        'sandbox: {ro_paths: ["${HOME}/../outside"]}',
+        'sandbox: {ro_paths: ["${OTHER}/data"]}',
+        'sandbox: {ro_paths: ["${HOME}suffix/data"]}',
+        'sandbox: {ro_paths: ["/tmp/${WORKSPACE}"]}',
+        'sandbox: {ro_paths: ["${HOME}/${XDG_CONFIG_HOME}"]}',
+        'sandbox: {rw_paths: ["/tmp/\\0"]}',
+        'sandbox: {deny_paths: ["/tmp/\\n"]}',
+        'sandbox: {env_passthrough: ["/bin"]}',
+        'sandbox: {env_passthrough: ["X=value"]}',
+        'sandbox: {env_passthrough: ["X\\0"]}',
+        'sandbox: {env_passthrough: [0]}',
+    ],
+)
+def test_sandbox_rejects_invalid_fields(tmp_path: Path, mapping: str) -> None:
+    path = tmp_path / "drongo.yaml"
+    path.write_text(SPEC_SAMPLE_YAML.replace('  github:', f'    {mapping}\n\n  github:'))
+    with pytest.raises(ConfigError, match=r"servers\.filesystem\.sandbox"):
+        load_config(path)
+
+
+def test_workspace_cannot_set_sandbox_configuration(tmp_path: Path) -> None:
+    path = tmp_path / ".drongo.yaml"
+    for setting in ('sandbox: {enabled: false}', 'require_sandbox: false', 'allow: []'):
+        path.write_text(f'schema_version: "0.1"\n{setting}\n')
+        with pytest.raises(ConfigError, match=setting.partition(":")[0]):
+            load_workspace_config(path)

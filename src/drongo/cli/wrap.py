@@ -465,6 +465,7 @@ async def run_wrap(
         client_writer = StdioFrameWriter(raw_writer)
     try:
         if requires_upstream(mode):
+            config.servers[server_name].require_unsandboxed_launch()
             daemon_endpoints: tuple | None = None
             if daemon_mode != "standalone":
                 daemon_endpoints = await _attach_daemon(

@@ -597,6 +597,7 @@ class DaemonServer:
         name = control.get("server")
         try:
             server = self.config.servers[name]
+            server.require_unsandboxed_launch()
             launch_hash = compute_l1_launch_hash(server)
             if control.get("l1_launch_hash") != launch_hash:
                 raise ConfigError(

@@ -7,6 +7,8 @@ or host-specific absolute paths (those live in local-exec-pins.json, never here)
 v0.3 adds the remote-upstream branch (SPEC-v0.3 §2.3): url, static headers, secret
 references, TLS policy and the protocol-version whitelist — same JCS canonicalization,
 still zero secret material.
+
+v0.5 includes the normalized sandbox declaration when present.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from drongo.config import ServerConfig
 from drongo.integrity.canonical import jcs_sha256
 from drongo.protocol import SUPPORTED_PROTOCOL_VERSIONS
 
+# Required in all stdio payloads. The sandbox declaration is conditional.
 L1_PAYLOAD_FIELDS: tuple[str, ...] = (
     "transport",
     "command",
@@ -75,7 +78,7 @@ def build_l1_launch_payload(server: ServerConfig) -> dict[str, Any]:
             sorted(server.integrity.binary_digests.items())
         )
 
-    return {
+    payload: dict[str, Any] = {
         "transport": server.transport,
         "command": server.command,
         "args": list(server.args),
@@ -84,6 +87,17 @@ def build_l1_launch_payload(server: ServerConfig) -> dict[str, Any]:
         "secrets": dict(sorted(server.secrets.items())),
         "integrity": integrity_payload,
     }
+    if server.sandbox is not None:
+        sandbox = server.sandbox
+        payload["sandbox"] = {
+            "enabled": sandbox.enabled,
+            "network": sandbox.network,
+            "ro_paths": sorted(set(sandbox.ro_paths)),
+            "rw_paths": sorted(set(sandbox.rw_paths)),
+            "deny_paths": sorted(set(sandbox.deny_paths)),
+            "env_passthrough": sorted(set(sandbox.env_passthrough)),
+        }
+    return payload
 
 
 def build_remote_l1_launch_payload(server: ServerConfig) -> dict[str, Any]:

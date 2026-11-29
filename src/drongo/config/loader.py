@@ -25,10 +25,12 @@ from drongo.config.models import (
     DrongoConfig,
     IntegrityConfig,
     ProfileConfig,
+    SandboxConfig,
     ServerConfig,
     WorkspaceConfig,
 )
 from drongo.config.paths import (
+    ALLOWED_PLACEHOLDERS,
     build_placeholder_context,
     expand_placeholders,
     resolve_home_dir,
@@ -66,7 +68,10 @@ LOOPBACK_BIND_HOSTS = frozenset({"127.0.0.1", "localhost"})
 DEFAULT_APPROVAL_TIMEOUT_MS = 60000
 
 _SECRET_REF_RE = re.compile(r"^env:[A-Za-z_][A-Za-z0-9_]*$")
+_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_SANDBOX_PATH_ROOTS = frozenset("${" + name + "}" for name in ALLOWED_PLACEHOLDERS)
+_SANDBOX_PATH_INVALID = re.compile(r"[\\\x00-\x1f\x7f\ud800-\udfff]")
 
 MINIMAL_CONFIG_YAML = """schema_version: "0.1"
 
@@ -234,7 +239,7 @@ def _parse_defaults(
             "audit_log",
         }
     )
-    allowed = required | {"approval_timeout_ms", "max_lease_ttl_ms"}
+    allowed = required | {"approval_timeout_ms", "max_lease_ttl_ms", "require_sandbox"}
     _reject_unknown_keys(defaults_map, allowed, field_name="defaults")
     _require_keys(defaults_map, required, field_name="defaults")
 
@@ -290,6 +295,9 @@ def _parse_defaults(
         audit_log_raw=audit_log_raw,
         audit_log=Path(audit_log_expanded),
         max_lease_ttl_ms=max_lease_ttl_ms,
+        require_sandbox=_require_bool(
+            defaults_map.get("require_sandbox", False), field_name="defaults.require_sandbox"
+        ),
     )
 
 
@@ -403,7 +411,7 @@ def _parse_integrity(raw_integrity: Any, *, server_name: str) -> IntegrityConfig
 
 _HEADER_TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 
-_STDIO_ONLY_FIELDS = frozenset({"command", "args", "env_allowlist", "env"})
+_STDIO_ONLY_FIELDS = frozenset({"command", "args", "env_allowlist", "env", "sandbox"})
 _REMOTE_ONLY_FIELDS = frozenset({"url", "headers", "tls_spki_sha256", "ca_bundle", "allow_insecure_http"})
 
 
@@ -445,6 +453,57 @@ def _validate_remote_url(name: str, raw_url: str, *, allow_insecure_http: bool) 
         )
 
 
+def _parse_sandbox(raw: Any, *, field: str, isolation: str) -> SandboxConfig:
+    path_fields = ("ro_paths", "rw_paths", "deny_paths")
+    sandbox = _require_mapping(raw, field_name=field)
+    _reject_unknown_keys(
+        sandbox, frozenset((*path_fields, "enabled", "network", "env_passthrough")),
+        field_name=field,
+    )
+    enabled = _require_bool(sandbox.get("enabled", False), field_name=f"{field}.enabled")
+    network = _require_str(sandbox.get("network", "none"), field_name=f"{field}.network")
+    if network not in {"none", "outbound"}:
+        raise ConfigError(f"Field '{field}.network' must be 'none' or 'outbound'.")
+
+    paths: dict[str, tuple[str, ...]] = {}
+    for key in path_fields:
+        values = _require_str_list(sandbox.get(key, []), field_name=f"{field}.{key}")
+        for index, value in enumerate(values):
+            location = f"{field}.{key}[{index}]"
+            root, _, rest = value.partition("/")
+            if (
+                not (value.startswith("/") or root in _SANDBOX_PATH_ROOTS)
+                or value.startswith("//")
+                or "${" in rest
+                or ".." in value.split("/")
+                or _SANDBOX_PATH_INVALID.search(value)
+            ):
+                raise ConfigError(
+                    f"Field '{location}' must be an absolute POSIX path or begin with "
+                    "an approved path placeholder, without traversal or invalid characters."
+                )
+            if root == "${WORKSPACE}" and isolation in {"per-profile", "shared"}:
+                raise ConfigError(f"Field '{location}' cannot use ${{WORKSPACE}} with '{isolation}'.")
+        paths[key] = values
+
+    env_passthrough = _require_str_list(
+        sandbox.get("env_passthrough", []), field_name=f"{field}.env_passthrough"
+    )
+    for index, name in enumerate(env_passthrough):
+        if not _ENV_NAME_RE.fullmatch(name):
+            raise ConfigError(
+                f"Invalid environment variable name in '{field}.env_passthrough[{index}]'."
+            )
+    return SandboxConfig(
+        enabled=enabled,
+        network=network,
+        ro_paths=paths["ro_paths"],
+        rw_paths=paths["rw_paths"],
+        deny_paths=paths["deny_paths"],
+        env_passthrough=env_passthrough,
+    )
+
+
 def _parse_server(name: str, raw_server: Any) -> ServerConfig:
     if not name or any(ch in name for ch in (".", "*", "?")) or any(ch.isspace() for ch in name):
         raise ConfigError(
@@ -467,6 +526,7 @@ def _parse_server(name: str, raw_server: Any) -> ServerConfig:
             "tls_spki_sha256",
             "ca_bundle",
             "allow_insecure_http",
+            "sandbox",
         }
     )
     required = frozenset({"integrity"})
@@ -606,6 +666,11 @@ def _parse_server(name: str, raw_server: Any) -> ServerConfig:
     else:
         isolation = DEFAULT_ISOLATION_MODE
 
+    sandbox = (
+        _parse_sandbox(smap["sandbox"], field=f"{field}.sandbox", isolation=isolation)
+        if "sandbox" in smap
+        else None
+    )
     return ServerConfig(
         name=name,
         transport=transport,
@@ -621,6 +686,7 @@ def _parse_server(name: str, raw_server: Any) -> ServerConfig:
         tls_spki_sha256=tls_spki_sha256,
         ca_bundle=ca_bundle,
         allow_insecure_http=allow_insecure_http,
+        sandbox=sandbox,
     )
 
 
@@ -840,6 +906,13 @@ def load_config(
         srv_name: _parse_server(srv_name, raw_srv)
         for srv_name, raw_srv in raw_servers.items()
     }
+    if defaults.require_sandbox:
+        for server in servers.values():
+            if not server.is_remote and (server.sandbox is None or not server.sandbox.enabled):
+                raise ConfigError(
+                    f"Field 'servers.{server.name}.sandbox.enabled' must be true "
+                    "when 'defaults.require_sandbox' is true."
+                )
 
     raw_profiles = _require_mapping(root["profiles"], field_name="profiles")
     defined_servers = set(servers)

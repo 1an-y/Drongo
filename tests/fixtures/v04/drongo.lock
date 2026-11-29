@@ -1,0 +1,29 @@
+{
+  "schema_version": "0.1",
+  "servers": {
+    "mock": {
+      "estimated_tool_def_tokens": 39,
+      "l1_launch_hash": "sha256:bbb0e57ef3f63ec603ce8b4dea399a161b080cb2faed8254f558532e00d1d865",
+      "l2": {
+        "guarantee": "dev_unpinned"
+      },
+      "l3_tools": {
+        "read_file": "sha256:a5b375405a486b4b36578f719ce952961e65881531b74518beb4681ed1204387"
+      },
+      "l4_capabilities": {
+        "capabilities": {
+          "logging": {},
+          "tools": {
+            "listChanged": true
+          }
+        },
+        "protocolVersion": "2025-11-25",
+        "tools_manifest_sha256": "sha256:7fcc2b3ced649cf3dacf464ca9502981e21c7d46c125f446ce4bf4eef59e353e"
+      },
+      "static_warnings": [],
+      "tool_def_jcs_bytes": {
+        "read_file": 156
+      }
+    }
+  }
+}

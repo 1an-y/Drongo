@@ -57,6 +57,7 @@ from drongo.config.models import (
     IntegrityConfig,
     ProfileConfig,
     ResolvedEffectiveConfig,
+    SandboxConfig,
     ServerConfig,
     WorkspaceConfig,
 )
@@ -114,6 +115,7 @@ __all__ = [
     "ProfileConfig",
     "REMOTE_TRANSPORTS",
     "ResolvedEffectiveConfig",
+    "SandboxConfig",
     "SUPPORTED_CLIENT_ADAPTERS",
     "SUPPORTED_DISCOVERY_MODES",
     "SUPPORTED_GUARANTEES",
