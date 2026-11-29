@@ -71,3 +71,14 @@ def test_gt119_targets_and_argument_diagnostics(sandbox):
     assert result['decision'] == 'DENY' and result['assertion_failures']
     invalid = sandbox.run(*base, '--method', 'tools/call', '--target', 'read_file', '--args-json', '{"x":1,"x":2}')
     assert invalid.code == 3 and '--args-json' in invalid.err
+
+
+def test_gt119_redaction_budget_masks_custom_preview(sandbox):
+    sandbox.write_config(sandbox.mock_server_yaml())
+    config = yaml.safe_load(sandbox.config_path.read_text())
+    config['redaction'] = {'rules': [{'name': 'reference', 'fields': ['ref']}]}
+    sandbox.config_path.write_text(yaml.safe_dump(config))
+    result = sandbox.run('policy', 'test', '--server', 'mock', '--method', 'tools/call',
+                         '--target', 'read_file', '--response-json', json.dumps([0] * 8193), '--json')
+    assert result.code == 0, result.err
+    assert json.loads(result.out)['response']['built_in_and_custom'] == '[REDACTED]'

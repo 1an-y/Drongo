@@ -27,6 +27,8 @@ async def receive_listener(channel: socket.socket) -> socket.socket:
     ready = loop.create_future()
 
     def receive():
+        if ready.done():
+            return
         try:
             message, fds, flags, _ = socket.recv_fds(channel, 1, 1, socket.MSG_CMSG_CLOEXEC)
         except BlockingIOError:

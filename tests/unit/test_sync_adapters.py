@@ -562,3 +562,13 @@ def test_adapters_only_write_the_proxy_launch_command_into_entries() -> None:
         section = adapter.entries(adapter.parse(out))["filesystem"]
         assert looks_managed(section) and section["args"] == ["wrap", "filesystem"], adapter.name
         assert "mcp-server-filesystem" not in out.decode("utf-8")
+
+
+def test_pi_switches_transport_and_clears_adapter_credentials():
+    adapter = make_adapter(_client('pi'))
+    data = b'{"mcpServers":{"files":{"url":"https://old.example.test","bearerTokenEnv":"OLD_TOKEN","description":"keep"}}}'
+    entry = adapter.declared_entry('files')
+    output = _patch(adapter, data, lambda document: adapter.set_entry(document, 'files', entry))
+    assert adapter.entries(adapter.parse(output)) == {'files': {**entry, 'description': 'keep'}}
+    with pytest.raises(SyncValidationError, match='adapter-specific authentication'):
+        adapter.import_entry({'url': 'https://old.example.test', 'bearerTokenEnv': 'OLD_TOKEN'})

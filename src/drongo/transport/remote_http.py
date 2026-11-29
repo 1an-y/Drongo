@@ -495,12 +495,15 @@ class RemoteUpstream:
             if response.status_code != 401:
                 yield response
                 return
-        refreshed = await self._oauth_bearer(access)
-        if not retry_safe:
-            raise RemoteTransportError("OAuth refreshed after HTTP 401; the original request was not replayed.")
-        async with client.stream(method, url, headers={**headers, "Authorization": f"Bearer {refreshed}"},
-                                 content=content) as response:
-            yield response
+        try:
+            refreshed = await self._oauth_bearer(access)
+            if not retry_safe:
+                raise RemoteTransportError("OAuth refreshed after HTTP 401; the original request was not replayed.")
+            async with client.stream(method, url, headers={**headers, "Authorization": f"Bearer {refreshed}"},
+                                     content=content) as response:
+                yield response
+        except NetworkPolicyDenied:
+            raise NetworkPolicyDenied(dispatch_unknown=method == "POST") from None
 
     async def _post_once(self, raw: bytes) -> None:
         assert self._client is not None

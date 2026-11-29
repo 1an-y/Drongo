@@ -10,18 +10,35 @@
 
 Drongo is a declarative Model Context Protocol (MCP) control plane and runtime security gateway. Define your upstream servers once, sync their proxy entries across supported clients, and enforce the same tool policy when each client calls them. Drongo 1.0 freezes the configuration, lockfile, state ledger, CLI and protocol contracts for the 1.x series. Existing v0.5.0 and v0.6.0 configurations and locks carry forward without a mandatory relock. See the [1.0 contract](docs/SPEC-v1.0.0.md).
 
-| Capability | Drongo 1.3 support |
+| Capability | Drongo 1.4 support |
 | --- | --- |
 | Upstreams | Local stdio, remote Streamable HTTP and legacy SSE |
 | Integrity | RFC 8785 launch and tool hashes, declared supply-chain guarantees, remote TLS evidence, protocol and capability validation |
 | Governance | Default-deny tool, resource and prompt policies, lexical parameter assertions, workspace restrictions, approval leases, durable execution history and the `UNKNOWN` recovery gate |
 | Daemon and discovery | Same-user Unix sockets, authenticated loopback HTTP, four pool isolation modes and policy-filtered progressive tool discovery |
 | Remote authentication and recovery | OAuth PKCE loopback and manual login, single-flight refresh, upstream SSE resume and bounded downstream replay persisted in SQLite |
-| Process confinement | Opt-in Linux bubblewrap and macOS Seatbelt for local stdio, with fail-closed startup and `drongo doctor` diagnostics. Linux supports optional per-instance task limits and per-process rlimits |
+| Process confinement | Opt-in Linux bubblewrap and macOS Seatbelt for local stdio, with fail-closed startup and `drongo doctor` diagnostics. Linux supports optional task limits, rlimits and Seccomp syscall filtering |
+| Network egress | Configurable domain and CIDR rules for remote MCP connections and Linux sandbox CONNECT tunnels |
 | Output redaction | Mandatory credential masking with optional global and per-server structured field and bounded regex rules for responses, audit and SSE replay |
-| Operations | Filtered audit history, decision and latency statistics, and persistent emergency freeze with lease revocation and managed process reclamation |
-| Client adapters | Codex, Claude Code, VS Code, OpenCode, Antigravity, ZCode, Qoder and Hermes, with ownership checks and journaled rollback. Pi remains disabled pending a verified extension schema |
+| Operations | Offline policy and redaction simulation, filtered audit history, decision and latency statistics, and persistent emergency freeze with lease revocation and managed process reclamation |
+| Client adapters | Codex, Claude Code, VS Code, OpenCode, Antigravity, ZCode, Qoder, Hermes and Pi via the `pi-mcp-adapter` extension, with ownership checks and journaled rollback. Pi sync is opt-in |
 | Runtime support | Python 3.12 or later. The release matrix covers Linux and macOS on Python 3.12 and 3.13 |
+
+### Test policy offline
+
+Use `drongo policy test` to inspect the configured verdict, rule matches and failed assertions for a tool, resource or prompt. You can preview built-in and custom masking with a synthetic response sample. The command reads configuration and workspace trust data without launching an upstream or opening the ledger.
+
+```sh
+drongo policy test --server filesystem --method tools/call --target read_file --args-json '{"path":"docs/guide.md"}' --json
+```
+
+`drongo init` declares Pi sync disabled. To use it with the `pi-mcp-adapter` extension, set `clients.pi.enabled` to `true` and confirm `config_path` points to the extension's `mcp-adapter.json`.
+
+### Restrict Linux sandbox and remote egress
+
+Set `sandbox.seccomp.profile` to `default` or `strict` on a Linux bubblewrap service. Add `deny_syscalls` for additional supported syscall names. Run `drongo doctor` to check filter loading on the host.
+
+Set `egress_allowlist` on remote servers or on the `sandbox` of an outbound Linux service. List exact domains, wildcard subdomains or CIDRs. The Linux sandbox uses an isolated TCP CONNECT gateway. Software inside the sandbox needs CONNECT proxy support. The [v1.4.0 specification](docs/SPEC-v1.4.0.md) describes rule combinations, workspace overrides and compatibility with existing locks.
 
 ## Quick start
 

@@ -7,7 +7,7 @@ from pathlib import Path
 from drongo.config import ConfigError, build_placeholder_context, load_config, resolve_effective_policy, resolve_server_secrets
 from drongo.policy.engine import evaluate_call, evaluate_target_details
 from drongo.runtime.egress import mask_response, redact_secret_values
-from drongo.storage.redact import known_secret_values, redact, register_secrets_in
+from drongo.storage.redact import REDACTED, known_secret_values, redact, register_secrets_in
 
 METHODS = ("tools/call", "resources/read", "prompts/get")
 
@@ -86,7 +86,7 @@ def run_policy_test(args: argparse.Namespace, *, drongo_home: Path, state_dir: P
             baseline = redact(baseline, scrub_keys=True)
         except (RecursionError, UnicodeError):
             raise ConfigError("Cannot safely redact the sample response.") from None
-        masked = mask_response({"result": baseline}, config.redaction + server.redaction)["result"]
+        masked = mask_response({"id": 0, "result": baseline}, config.redaction + server.redaction).get("result", REDACTED)
         result["response"] = {"built_in": baseline, "built_in_and_custom": masked, "changed": baseline != sample or masked != baseline}
 
     if args.as_json:

@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.0]
+
+- **M42.** Added read-only `drongo policy test` for tools, resources and prompts, including response masking previews. Added opt-in transactional Pi sync for the `pi-mcp-adapter` extension.
+- **M43.** Added independent Linux bubblewrap Seccomp profiles, additional syscall denials, workspace tightening, and fail-closed launch and `doctor` checks.
+- **M44.** Added domain and CIDR egress admission for remote HTTP/SSE, OAuth requests and Linux sandbox TCP CONNECT. Denials are audited without target or credential values.
+- **M45.** Verified quota, Seccomp, egress, redaction and policy simulation together, plus v1.3.0 lock, SQLite v3 ledger and SSE cursor continuity.
+
 ## [1.3.0]
 
 - **M39.** Added Linux bubblewrap resource limits, per-instance cgroup task budgets, workspace tightening and fail-closed readiness checks. Existing L1 hashes carry forward when limits are absent.
@@ -74,6 +81,7 @@
 - Client import with secret references and redacted integrity and sync plans. `sync` defaults to all enabled clients and reports launch fields it clears during explicit adoption.
 - Apache-2.0 packaging, Linux and macOS CI on Python 3.12 and 3.13, isolated wheel smoke tests, and Trusted Publishing workflows for TestPyPI and PyPI.
 
+[1.4.0]: https://github.com/1an-y/Drongo/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/1an-y/Drongo/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/1an-y/Drongo/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/1an-y/Drongo/compare/v1.0.0...v1.1.0
