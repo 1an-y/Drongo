@@ -67,7 +67,7 @@ async def test_gt74_migrate_v03_without_relocking(sandbox):
 
     migrated = _history(database)
     assert migrated[0][:1] == versions
-    assert [row[0] for row in migrated[0]] == [1, 2]
+    assert [row[0] for row in migrated[0]] == [1, 2, 3]
     assert migrated[1:] == (session, approvals, [(*row, None) for row in executions])
 
     async with running_daemon(sandbox), wrapped(sandbox, daemon_mode="require") as proxy:

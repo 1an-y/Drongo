@@ -50,6 +50,17 @@ class SandboxConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class OAuthConfig:
+    enabled: bool
+    issuer: str
+    client_id: str
+    client_secret: str | None
+    scopes: tuple[str, ...]
+    token_store: str
+    refresh_margin_sec: int
+
+
+@dataclass(frozen=True, slots=True)
 class ServerConfig:
     name: str
     transport: str
@@ -68,6 +79,7 @@ class ServerConfig:
     ca_bundle: str | None = None
     allow_insecure_http: bool = False
     sandbox: SandboxConfig | None = None
+    oauth: OAuthConfig | None = None
 
     @property
     def is_remote(self) -> bool:

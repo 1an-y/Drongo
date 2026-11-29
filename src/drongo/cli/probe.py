@@ -19,6 +19,7 @@ from typing import Any, TextIO
 
 from drongo import __version__
 from drongo.config import (
+    ConfigError,
     ServerConfig,
     build_placeholder_context,
     expand_placeholders,
@@ -245,6 +246,9 @@ def build_remote_endpoint(
     are resolved lazily here — the resolved values only ever live in memory.
     """
     from drongo.integrity import normalize_remote_url
+
+    if server.oauth is not None and server.oauth.enabled:
+        raise ConfigError("OAuth-enabled upstreams require an available OAuth authentication runtime.")
 
     context = build_placeholder_context(cwd=cwd, env=env)
     headers = {

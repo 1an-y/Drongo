@@ -16,6 +16,7 @@ under `umask 0077` and enforced to 0600 on every open.
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import time
@@ -23,8 +24,10 @@ import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any, Iterator, Sequence
 
+from drongo.storage.redact import redact
 from drongo.storage.state import (
     CLOSED_STATE,
     READY_STATE,
@@ -38,7 +41,10 @@ from drongo.storage.state import (
 )
 
 STATE_DB_FILENAME = "state.db"
-SUPPORTED_SCHEMA_VERSION = 2
+SUPPORTED_SCHEMA_VERSION = 3
+REPLAY_MAX_EVENTS = 1024
+REPLAY_MAX_EVENT_BYTES = 256 * 1024
+REPLAY_TTL_SECONDS = 300
 #: Terminal execution records younger than this are kept (SPEC-v0.2 §6.5).
 EXECUTION_RETENTION_DAYS = 7
 BUSY_TIMEOUT_MS = 5000
@@ -145,6 +151,19 @@ _MIGRATION_V2 = (
     """,
 )
 
+_MIGRATION_V3 = (
+    """CREATE TABLE sse_replay (
+        event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        stream_id TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        payload BLOB NOT NULL,
+        created_at REAL NOT NULL
+    )""",
+    "CREATE INDEX idx_replay_stream ON sse_replay(session_id, stream_id, event_id)",
+    "CREATE INDEX idx_replay_expiry ON sse_replay(created_at)",
+)
+
 _V1_COLUMNS: dict[str, frozenset[str]] = {
     "sessions": frozenset(
         {"session_id", "server_name", "workspace_path", "profile_name", "fsm_state",
@@ -160,7 +179,7 @@ _V1_COLUMNS: dict[str, frozenset[str]] = {
          "state", "dispatched_at", "finished_at", "error_code", "resolution_note"}
     ),
 }
-_EXPECTED_COLUMNS = {
+_V2_COLUMNS = {
     **_V1_COLUMNS,
     "tool_executions": _V1_COLUMNS["tool_executions"] | {"lease_id"},
     "lease_candidates": frozenset({"approval_id", "path_prefix_hash"}),
@@ -170,7 +189,15 @@ _EXPECTED_COLUMNS = {
         "expires_at", "revoked_at",
     }),
 }
+_EXPECTED_COLUMNS = {
+    **_V2_COLUMNS,
+    "sse_replay": frozenset({"event_id", "session_id", "stream_id", "event_type", "payload", "created_at"}),
+}
 _OUR_TABLES = frozenset(_EXPECTED_COLUMNS)
+
+
+class ReplayCursorError(Exception):
+    """An SSE cursor cannot be resumed in this session."""
 
 
 class StateStoreError(Exception):
@@ -298,7 +325,7 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
             "CREATE TABLE IF NOT EXISTS schema_migrations ("
             "version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
         )
-        for version, statements in ((1, _MIGRATION_V1), (2, _MIGRATION_V2)):
+        for version, statements in ((1, _MIGRATION_V1), (2, _MIGRATION_V2), (3, _MIGRATION_V3)):
             with self._immediate():
                 current = self._conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
                 if current is not None and current > SUPPORTED_SCHEMA_VERSION:
@@ -308,8 +335,8 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
                     )
                 if current is not None and current >= version:
                     continue
-                if current == 1:
-                    self._verify_schema(schema_version=1)
+                if current is not None:
+                    self._verify_schema(schema_version=current)
                 for statement in statements:
                     self._conn.execute(statement)
                 self._conn.execute(
@@ -323,7 +350,7 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
         ours to repair."""
         assert self._conn is not None
         tables = {row[0] for row in self._conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        stranger = tables - {"schema_migrations"} - _OUR_TABLES
+        stranger = tables - {"schema_migrations", "sqlite_sequence"} - _OUR_TABLES
         if stranger:
             raise StateStoreError(
                 f"'{self.db_path}' holds tables that are not Drongo's ({sorted(stranger)}); "
@@ -347,7 +374,10 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
             )
         if versions != list(range(1, schema_version + 1)):
             raise StateStoreError(f"'{self.db_path}' has an invalid schema migration history.")
-        expected_columns = _V1_COLUMNS if schema_version == 1 else _EXPECTED_COLUMNS
+        expected_columns = {1: _V1_COLUMNS, 2: _V2_COLUMNS, 3: _EXPECTED_COLUMNS}[schema_version]
+        unexpected = (tables & _OUR_TABLES) - expected_columns.keys()
+        if unexpected:
+            raise StateStoreError("State database has unexpected tables for its schema version.")
         missing = expected_columns.keys() - tables
         if missing:
             raise StateStoreError(
@@ -398,6 +428,48 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
         if self._conn is None:
             raise StateStoreError("The state store is closed.")
         return self._conn
+
+    @staticmethod
+    def _prune_replay(conn: sqlite3.Connection, now: float) -> None:
+        conn.execute("DELETE FROM sse_replay WHERE created_at <= ?", (now - REPLAY_TTL_SECONDS,))
+        conn.execute(
+            "DELETE FROM sse_replay WHERE event_id <= (SELECT event_id FROM sse_replay "
+            "ORDER BY event_id DESC LIMIT 1 OFFSET ?)", (REPLAY_MAX_EVENTS,)
+        )
+
+    def prune_replay(self) -> None:
+        with self._translated(), self._immediate() as conn:
+            self._prune_replay(conn, time.time())
+
+    def add_replay_event(self, session_id: str, stream_id: str, event_type: str,
+                         payload: Mapping[str, Any]) -> tuple[int, bytes]:
+        data = json.dumps(redact(payload), ensure_ascii=True, allow_nan=False).encode()
+        if len(data) > REPLAY_MAX_EVENT_BYTES:
+            raise StateStoreError("SSE replay event exceeds its persistence size limit.")
+        with self._translated(), self._immediate() as conn:
+            now = time.time()
+            inserted = conn.execute(
+                "INSERT INTO sse_replay(session_id, stream_id, event_type, payload, created_at) VALUES (?, ?, ?, ?, ?)",
+                (session_id, stream_id, event_type, data, now),
+            )
+            self._prune_replay(conn, now)
+            return inserted.lastrowid, data
+
+    def read_replay(self, session_id: str, event_id: int) -> tuple[str, list[tuple[int, bytes]]]:
+        with self._translated(), self._immediate() as conn:
+            self._prune_replay(conn, time.time())
+            cursor = conn.execute(
+                "SELECT stream_id FROM sse_replay WHERE session_id = ? AND event_id = ?",
+                (session_id, event_id),
+            ).fetchone()
+            if cursor is not None:
+                stream_id = cursor[0]
+                rows = conn.execute(
+                    "SELECT event_id, payload FROM sse_replay WHERE session_id = ? AND stream_id = ? "
+                    "AND event_id > ? ORDER BY event_id", (session_id, stream_id, event_id),
+                ).fetchall()
+                return stream_id, rows
+        raise ReplayCursorError("SSE replay cursor is unavailable.")
 
     def close(self) -> None:
         """Close the connection; SQLite then checkpoints and removes -wal / -shm."""

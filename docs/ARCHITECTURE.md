@@ -127,3 +127,7 @@ runtime   sync   transport  process
 M22 由 `config` 解码沙箱声明，`integrity` 将规范化声明纳入 L1。现有线上入口在沙箱启用而后端未交付时拒绝启动。后续由 `sandbox` 消费配置与标准库，`process` 消费沙箱后端。调度和隔离池仍由既有运行层与 CLI 负责。参数策略继续零 I/O，实际文件系统与进程边界归 OS 后端。
 
 契约见 [v0.5 增量规格](SPEC-v0.5.md)。
+
+## v0.6.0 增量
+
+OAuth 网络调用由 `transport/` 执行，CLI 组装配置和存储回调。`storage/` 提供密文凭据接口与 SQLite 重放表，`runtime/` 保持既有治理，`policy/` 无 I/O。11 模块依赖 DAG 保持不变。

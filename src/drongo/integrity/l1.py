@@ -14,6 +14,7 @@ v0.5 includes the normalized sandbox declaration when present.
 from __future__ import annotations
 
 import urllib.parse
+from dataclasses import asdict
 from typing import Any
 
 from drongo.config import ServerConfig
@@ -112,7 +113,7 @@ def build_remote_l1_launch_payload(server: ServerConfig) -> dict[str, Any]:
     if server.ca_bundle is not None:
         tls_payload["ca_bundle"] = server.ca_bundle
 
-    return {
+    payload: dict[str, Any] = {
         "transport": server.transport,
         "url": normalize_remote_url(server.url or ""),
         "headers": dict(sorted(server.headers.items())),
@@ -120,6 +121,10 @@ def build_remote_l1_launch_payload(server: ServerConfig) -> dict[str, Any]:
         "tls": tls_payload,
         "protocol_versions": list(SUPPORTED_PROTOCOL_VERSIONS),
     }
+    if server.oauth is not None:
+        payload["oauth"] = asdict(server.oauth)
+        payload["oauth"]["scopes"] = list(server.oauth.scopes)
+    return payload
 
 
 def compute_l1_launch_hash(server: ServerConfig) -> str:

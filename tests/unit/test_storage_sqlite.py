@@ -103,7 +103,7 @@ def test_first_open_creates_private_files_and_is_idempotent(tmp_path: Path) -> N
     assert stat.S_IMODE((state_dir / "state.db").stat().st_mode) == 0o600
 
     with raw_db(state_dir / "state.db") as conn:
-        assert [row[0] for row in conn.execute("SELECT version FROM schema_migrations")] == [1, 2]
+        assert [row[0] for row in conn.execute("SELECT version FROM schema_migrations")] == [1, 2, 3]
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {"sessions", "approvals", "tool_executions"} <= tables
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
@@ -111,7 +111,7 @@ def test_first_open_creates_private_files_and_is_idempotent(tmp_path: Path) -> N
     box2 = _store(tmp_path)  # reopening applies nothing and changes no version rows
     box2.close()
     with raw_db(state_dir / "state.db") as conn:
-        assert [row[0] for row in conn.execute("SELECT version FROM schema_migrations")] == [1, 2]
+        assert [row[0] for row in conn.execute("SELECT version FROM schema_migrations")] == [1, 2, 3]
     box.close()
 
 
@@ -163,7 +163,7 @@ def test_concurrent_first_starts_migrate_once(tmp_path: Path) -> None:
 
     assert errors == []
     with raw_db(tmp_path / "state" / "state.db") as conn:
-        assert [row[0] for row in conn.execute("SELECT version FROM schema_migrations")] == [1, 2]
+        assert [row[0] for row in conn.execute("SELECT version FROM schema_migrations")] == [1, 2, 3]
         assert conn.execute("SELECT count(*) FROM sessions").fetchone()[0] == 2
 
 
@@ -474,7 +474,7 @@ def _break(db_path: Path, breaker: str, original: bytes) -> None:
             conn.execute("INSERT INTO schema_migrations VALUES (99, '2026-01-01T00:00:00Z')")
     elif breaker == "missing-column":
         with raw_db(db_path) as conn:
-            for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name != 'schema_migrations'").fetchall():
+            for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('schema_migrations', 'sqlite_sequence')").fetchall():
                 conn.execute(f"DROP TABLE {name}")
             conn.execute("DELETE FROM schema_migrations")
             # sessions and approvals keep their real shape; only tool_executions is crippled,

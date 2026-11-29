@@ -49,7 +49,7 @@ def _break(db_path: Path, breaker: str) -> None:
         conn = sqlite3.connect(db_path)
         with conn:
             for (name,) in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name != 'schema_migrations'"
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('schema_migrations', 'sqlite_sequence')"
             ).fetchall():
                 conn.execute(f"DROP TABLE {name}")
             conn.execute("DELETE FROM schema_migrations")

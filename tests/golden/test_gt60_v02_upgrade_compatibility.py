@@ -101,7 +101,7 @@ async def test_gt60_v02_upgrade(sandbox: DrongoSandbox, spawn_log: list) -> None
 
     migrated = _snapshot_history(database)
     assert migrated["migrations"][:1] == history_before["migrations"]
-    assert [row[0] for row in migrated["migrations"]] == [1, 2]
+    assert [row[0] for row in migrated["migrations"]] == [1, 2, 3]
     schema_after = {name: (kind, sql) for kind, name, sql in migrated["schema"]}
     for kind, name, sql in history_before["schema"]:
         if name == "tool_executions":

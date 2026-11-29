@@ -24,6 +24,7 @@ from drongo.config.models import (
     DefaultsConfig,
     DrongoConfig,
     IntegrityConfig,
+    OAuthConfig,
     ProfileConfig,
     SandboxConfig,
     ServerConfig,
@@ -133,7 +134,9 @@ def _load_yaml_mapping(path: Path) -> dict[str, Any]:
     try:
         loaded = yaml.load(raw_text, Loader=_StrictSafeLoader)
     except yaml.YAMLError as exc:
-        raise ConfigError(f"Invalid YAML in '{path}': {exc}") from exc
+        mark = getattr(exc, "problem_mark", None)
+        location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        raise ConfigError(f"Invalid YAML in '{path}'{location}.") from None
 
     if not isinstance(loaded, dict):
         raise ConfigError(f"Configuration root in '{path}' must be a YAML mapping.")
@@ -412,7 +415,7 @@ def _parse_integrity(raw_integrity: Any, *, server_name: str) -> IntegrityConfig
 _HEADER_TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 
 _STDIO_ONLY_FIELDS = frozenset({"command", "args", "env_allowlist", "env", "sandbox"})
-_REMOTE_ONLY_FIELDS = frozenset({"url", "headers", "tls_spki_sha256", "ca_bundle", "allow_insecure_http"})
+_REMOTE_ONLY_FIELDS = frozenset({"url", "headers", "tls_spki_sha256", "ca_bundle", "allow_insecure_http", "oauth"})
 
 
 def _validate_remote_url(name: str, raw_url: str, *, allow_insecure_http: bool) -> None:
@@ -504,6 +507,40 @@ def _parse_sandbox(raw: Any, *, field: str, isolation: str) -> SandboxConfig:
     )
 
 
+def _parse_oauth(raw: Any, *, field: str) -> OAuthConfig:
+    oauth = _require_mapping(raw, field_name=field)
+    required = frozenset({"issuer", "client_id"})
+    _reject_unknown_keys(oauth, required | {
+        "enabled", "client_secret", "scopes", "token_store", "refresh_margin_sec",
+    }, field_name=field)
+    _require_keys(oauth, required, field_name=field)
+    enabled = _require_bool(oauth.get("enabled", False), field_name=f"{field}.enabled")
+    issuer = _require_str(oauth["issuer"], field_name=f"{field}.issuer")
+    try:
+        parsed = urllib.parse.urlsplit(issuer)
+        enabled_port = parsed.port is None or parsed.port > 0
+        valid = parsed.scheme == "https" and parsed.hostname and enabled_port
+    except ValueError:
+        valid = False
+    if not valid or any(ch.isspace() or ord(ch) < 32 for ch in issuer) or any(
+        ch in issuer for ch in "?#@\\"
+    ):
+        raise ConfigError(f"Field '{field}.issuer' must be an HTTPS issuer URL without credentials, query or fragment.")
+    for key in ("client_id", "client_secret"):
+        if key in oauth and not (
+            isinstance(oauth[key], str) and _SECRET_REF_RE.fullmatch(oauth[key])
+        ):
+            raise ConfigError(f"Field '{field}.{key}' must use an env: reference.")
+    scopes = _require_str_list(oauth.get("scopes", []), field_name=f"{field}.scopes")
+    if any(not re.fullmatch(r"[\x21\x23-\x5b\x5d-\x7e]+", scope) for scope in scopes):
+        raise ConfigError(f"Field '{field}.scopes' contains an invalid scope.")
+    store = _require_str(oauth.get("token_store", "default"), field_name=f"{field}.token_store")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", store):
+        raise ConfigError(f"Field '{field}.token_store' must be a storage label of 1–64 ASCII letters, digits, underscores or hyphens.")
+    margin = _require_positive_int(oauth.get("refresh_margin_sec", 60), field_name=f"{field}.refresh_margin_sec")
+    return OAuthConfig(enabled, issuer, oauth["client_id"], oauth.get("client_secret"), tuple(sorted(set(scopes))), store, margin)
+
+
 def _parse_server(name: str, raw_server: Any) -> ServerConfig:
     if not name or any(ch in name for ch in (".", "*", "?")) or any(ch.isspace() for ch in name):
         raise ConfigError(
@@ -527,6 +564,7 @@ def _parse_server(name: str, raw_server: Any) -> ServerConfig:
             "ca_bundle",
             "allow_insecure_http",
             "sandbox",
+            "oauth",
         }
     )
     required = frozenset({"integrity"})
@@ -671,6 +709,10 @@ def _parse_server(name: str, raw_server: Any) -> ServerConfig:
         if "sandbox" in smap
         else None
     )
+    oauth = _parse_oauth(smap["oauth"], field=f"{field}.oauth") if "oauth" in smap else None
+    if oauth is not None and oauth.enabled:
+        if allow_insecure_http or any(key.lower() == "authorization" for key in headers_map.keys() | secrets_map.keys()):
+            raise ConfigError(f"Field '{field}.oauth' requires HTTPS and exclusive control of Authorization.")
     return ServerConfig(
         name=name,
         transport=transport,
@@ -687,6 +729,7 @@ def _parse_server(name: str, raw_server: Any) -> ServerConfig:
         ca_bundle=ca_bundle,
         allow_insecure_http=allow_insecure_http,
         sandbox=sandbox,
+        oauth=oauth,
     )
 
 
