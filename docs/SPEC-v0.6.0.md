@@ -74,5 +74,5 @@ v0.6.0 继承已发布的 v0.5.0 基线 `a1abf48093d35c5d388b6a2a758601aa2a7306b
 - SQLite Schema v3 事务性迁移 v1/v2，保留历史。全库保留最新 1024 条事件，TTL 300 秒，单条脱敏载荷上限 256 KiB，合计最多 16 MiB。记录 ID 递增且不复用。读写时清理过期与超量记录，HTTP daemon 启动和运行期间周期清理，SQLite WAL 在检查点后回到配置的 4 MiB 保留上限。保留窗口不改变 `UNKNOWN` 的持久化期限。
 - 登录交换仅接受绑定当前尝试的授权码。完整回调 URL 必须匹配环回 redirect URI 与 `state`。裸授权码通过同一事务的 verifier 绑定，直接从用户终端无回显读取。登出清除本地认证状态。
 - 下游重放游标失效返回 HTTP `410`，事件仅在原会话和流内可见。进程重启后恢复的是历史 SSE 事件，尚未完成的 JSON-RPC 派发仍适用原账本的恢复语义。
-- `drongo auth login SERVER_NAME --manual` 直接使用手动输入。预配置 issuer 的 RFC 8414 元数据必须精确匹配 issuer 且声明 `S256`，交互及换币端点须同 issuer 源。机密客户端使用元数据中声明的 `client_secret_post`。后台刷新失败保留失效标记。HTTP 401 触发刷新，安全读取可重试一次，已发送的 `tools/call` 不重发。
+- `drongo auth login SERVER_NAME --manual` 直接使用手动输入。预配置 issuer 的 RFC 8414 元数据必须精确匹配 issuer 且声明 `S256`，交互及换币端点须同 issuer 源。机密客户端优先使用 `client_secret_basic`（元数据省略时的默认值），也支持元数据中声明的 `client_secret_post`。后台刷新失败保留失效标记。HTTP 401 触发刷新，安全读取可重试一次，已发送的 `tools/call` 不重发。
 - 上游单流最多重连续传三次，使用原会话、已协商的协议版本和最后一个已接收的事件 ID。下游 SSE 响应流在派发前持久化一个无载荷游标，重连只返回该流的后续事件。重启会轮换下游 Bearer token，客户端使用新 token 重放旧会话的已持久化事件。重启后的存量会话只提供历史重放，新调用须重新初始化。

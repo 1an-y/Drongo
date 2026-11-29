@@ -47,6 +47,7 @@ async def running_daemon(
     *,
     idle_ttl_ms: int = 300000,
     http: DaemonHttpConfig | None = None,
+    cwd: Path | None = None,
 ):
     """Wait for all configured listeners before yielding the daemon."""
     daemon_config = DaemonConfig(
@@ -57,7 +58,7 @@ async def running_daemon(
         drongo_home=sandbox.drongo_home,
         state_dir=sandbox.state_dir,
         env=sandbox.env,
-        cwd=sandbox.root,
+        cwd=sandbox.root if cwd is None else cwd,
     )
     ready_event = asyncio.Event()
 

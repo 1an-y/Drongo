@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote_plus, urlencode, urlsplit
 
 import httpx
 
@@ -29,7 +29,7 @@ def _origin(url: str) -> tuple[str, str, int]:
     try:
         parsed = urlsplit(url)
         if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
-            or parsed.fragment or any(c.isspace() or ord(c) < 32 for c in url) or "\\" in url):
+            or parsed.fragment or parsed.port == 0 or any(c.isspace() or ord(c) < 32 for c in url) or "\\" in url):
             raise ValueError
         return parsed.scheme, parsed.hostname, parsed.port or 443
     except (ValueError, TypeError):
@@ -45,7 +45,7 @@ class AuthorizationServer:
     scopes: tuple[str, ...]
     tls: RemoteEndpoint
 
-    async def _request(self, url: str, mapper: Callable, *, post: dict | None = None) -> dict:
+    async def _request(self, url: str, mapper: Callable, *, post: dict | None = None, auth=None) -> dict:
         if _origin(url) != _origin(self.issuer):
             raise OAuthError("OAuth metadata endpoint is outside the configured issuer origin.")
         try:
@@ -54,7 +54,7 @@ class AuthorizationServer:
             async with asyncio.timeout(10):
                 async with httpx.AsyncClient(verify=build_ssl_context(ca_bundle=self.tls.ca_bundle),
                                              follow_redirects=False, trust_env=False) as client:
-                    async with client.stream("GET" if post is None else "POST", url, data=post,
+                    async with client.stream("GET" if post is None else "POST", url, data=post, auth=auth,
                                              headers={"Accept": "application/json"}) as response:
                         if response.status_code not in {200, 400, 401}:
                             raise OAuthError(f"OAuth endpoint returned HTTP {response.status_code}.")
@@ -120,11 +120,16 @@ class AuthorizationServer:
             return {"access_token": access, "refresh_token": refresh, "expires_at": time.time() + expires}
 
         data = {**form, "client_id": self.client_id, "resource": self.resource}
+        auth = None
         if self.client_secret is not None:
-            if "client_secret_post" not in metadata.get("token_endpoint_auth_methods_supported", ()):
-                raise OAuthError("OAuth issuer must advertise client_secret_post for this confidential client.")
-            data["client_secret"] = self.client_secret
-        return await self._request(metadata["token_endpoint"], validate, post=data)
+            methods = metadata.get("token_endpoint_auth_methods_supported", ["client_secret_basic"])
+            if "client_secret_basic" in methods:
+                auth = (quote_plus(data.pop("client_id")), quote_plus(self.client_secret))
+            elif "client_secret_post" in methods:
+                data["client_secret"] = self.client_secret
+            else:
+                raise OAuthError("OAuth issuer advertises no supported confidential client authentication method.")
+        return await self._request(metadata["token_endpoint"], validate, post=data, auth=auth)
 
 
 @dataclass(slots=True)

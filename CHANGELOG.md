@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0]
+
+- **M27.** Added remote OAuth configuration bound into L1, authenticated private credential storage, and a transactional SQLite v3 upgrade with a bounded SSE event table.
+- **M28.** Added `drongo auth login/status/logout`, PKCE `S256` loopback and manual login, single-flight refresh, and fail-closed handling for expired or revoked credentials.
+- **M29.** Added upstream SSE `Last-Event-ID` resume and downstream redacted replay across daemon restarts. Expired or unknown cursors fail explicitly and replay never resends a tool call.
+- **M30.** Added GT-91 through GT-98 with OAuth, SSE, parameter policy, lease approvals, `UNKNOWN` recovery, OS sandbox, and v0.5.0 upgrade coverage.
+
 ## [0.5.0]
 
 - **M22.** Added opt-in stdio sandbox policies, a global `require_sandbox` gate, and normalized sandbox declarations in L1. Existing unsandboxed locks retain their hashes.
@@ -44,6 +51,7 @@
 - Client import with secret references and redacted integrity and sync plans. `sync` defaults to all enabled clients and reports launch fields it clears during explicit adoption.
 - Apache-2.0 packaging, Linux and macOS CI on Python 3.12 and 3.13, isolated wheel smoke tests, and Trusted Publishing workflows for TestPyPI and PyPI.
 
+[0.6.0]: https://github.com/1an-y/Drongo/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/1an-y/Drongo/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/1an-y/Drongo/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/1an-y/Drongo/compare/v0.2.0...v0.3.0

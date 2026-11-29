@@ -1,6 +1,6 @@
 """Remote MCP upstream transports (SPEC-v0.3 §2): Streamable HTTP and legacy SSE.
 
-`httpx` is authorized ONLY inside this module (INV-24 / ADR-008). The hard red lines
+`httpx` is authorized only inside the transport domain (INV-24 / ADR-008). The hard red lines
 live here and cannot be turned off by configuration:
 
 - redirects: `follow_redirects=False`; any 3xx is fail-closed (SSRF / pin-bypass);

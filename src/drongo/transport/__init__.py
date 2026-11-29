@@ -1,5 +1,5 @@
 """Full-duplex JSON-RPC 2.0 framing (16 MB hard cap): stdio subprocesses and v0.3
-remote HTTP/SSE upstreams (httpx authorized only inside `remote_http`, INV-24)."""
+remote HTTP/SSE upstreams (httpx confined to the transport domain, INV-24)."""
 
 from drongo.transport.bridge import StdioProtocolBridge
 from drongo.transport.remote_http import (

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcp-drongo"
-version = "0.5.0"
+version = "0.6.0"
 description = "Declarative MCP control plane and runtime security gateway for AI agents."
 readme = "README.md"
 license = "Apache-2.0"

@@ -11,6 +11,7 @@ import os
 import secrets
 import sys
 import time
+import warnings
 import webbrowser
 from collections.abc import Mapping
 from dataclasses import replace
@@ -51,7 +52,8 @@ def authenticated_endpoint(server, endpoint, env):
     known = set(filter(None, [issuer.client_secret]))
 
     def remember(record):
-        values = [record.get("access_token"), record.get("refresh_token")]
+        access = record.get("access_token")
+        values = [access, f"Bearer {access}" if access else None, record.get("refresh_token")]
         known.update(value for value in values if value)
         register_secret_values(known)
 
@@ -121,11 +123,12 @@ async def _login(issuer, store, *, manual: bool) -> None:
             writer.close()
             callbacks.discard(task)
 
-    listener = await asyncio.start_server(callback, "127.0.0.1", 0, limit=8192)
+    listener = await asyncio.start_server(callback, "127.0.0.1", 0, limit=8192, start_serving=False)
     try:
         authority = f"127.0.0.1:{listener.sockets[0].getsockname()[1]}"
         redirect = f"http://{authority}/callback"
         url = issuer.authorization_url(metadata, redirect_uri=redirect, challenge=challenge, state=state)
+        await listener.start_serving()
         print(f"Open this authorization URL in your browser:\n{url}", file=sys.stderr)
         launched = False
         if not manual and (sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
@@ -141,9 +144,13 @@ async def _login(issuer, store, *, manual: bool) -> None:
                 print("Loopback callback timed out. Complete authorization manually.", file=sys.stderr)
         if code is None:
             try:
-                value = getpass.getpass("Paste the authorization code or complete callback URL: ").strip()
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", getpass.GetPassWarning)
+                    value = getpass.getpass("Paste the authorization code or complete callback URL: ").strip()
             except EOFError:
                 raise OAuthError("OAuth login cancelled.") from None
+            except getpass.GetPassWarning:
+                raise OAuthError("OAuth login needs a terminal that can disable input echo.") from None
             code = _callback_code(value, redirect, state, manual=True)
         async with store.exclusive():
             record = await issuer.token(metadata, {"grant_type": "authorization_code", "code": code,
