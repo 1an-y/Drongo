@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import os
+import re
 import signal
 import sys
 import time
 from collections.abc import Awaitable, Mapping, Sequence
 from pathlib import Path
+from urllib.parse import quote, quote_plus
 
 from drongo.config import (
     ConfigError,
@@ -140,6 +144,40 @@ async def spawn_stdio_process(
     return await _spawn((command, *args), clean_env, cwd, stream_limit)
 
 
+async def _seatbelt_stderr_tail(
+    stream: asyncio.StreamReader, env: Mapping[str, str],
+) -> str:
+    limit = 8192
+    tail = bytearray()
+    truncated = False
+    while chunk := await stream.read(4096):
+        tail.extend(chunk)
+        if len(tail) > limit:
+            del tail[:-limit]
+            truncated = True
+    if truncated:
+        # Ignore the partial first line, which might start inside a private value.
+        _, newline, tail = tail.partition(b"\n")
+        if not newline:
+            return "[oversized stderr line omitted]"
+    text = tail.decode(errors="replace").strip()
+    values: set[str] = set()
+    for value in env.values():
+        if not value:
+            continue
+        encoded = os.fsencode(value)
+        values.update((value, quote(value, errors="surrogatepass"), quote_plus(value, errors="surrogatepass"),
+                       json.dumps(value, ensure_ascii=True)[1:-1], repr(value)[1:-1]))
+        values.update(variant.decode().rstrip("=") for variant in
+                      (base64.b64encode(encoded), base64.urlsafe_b64encode(encoded)))
+        values.update(value.splitlines())
+    values.discard("")
+    if values:
+        pattern = "|".join(re.escape(value) for value in sorted(values, key=len, reverse=True))
+        text = re.sub(pattern, "[REDACTED]", text)
+    return "\n".join(text.splitlines()[-8:])[-2048:]
+
+
 async def spawn_server_stdio(
     server: ServerConfig,
     *,
@@ -175,15 +213,28 @@ async def spawn_server_stdio(
                 async with asyncio.timeout(5):
                     marker = await child.stdout.readexactly(len(launch.ready))
                 if marker != launch.ready:
-                    raise ConfigError(
-                        "Seatbelt bootstrap returned an invalid readiness marker."
-                    )
-            except BaseException as exc:
+                    raise ConfigError("Seatbelt bootstrap returned an invalid readiness marker.")
+            except (TimeoutError, asyncio.IncompleteReadError, ConfigError) as exc:
+                assert child.stderr is not None
+                stderr = asyncio.create_task(_seatbelt_stderr_tail(child.stderr, launch_env))
+                try:
+                    await child.terminate_process_group()
+                    try:
+                        detail = await asyncio.wait_for(stderr, timeout=1)
+                    except (OSError, TimeoutError):
+                        detail = "stderr unavailable"
+                finally:
+                    stderr.cancel()
+                    await asyncio.gather(stderr, return_exceptions=True)
+                reason = (
+                    str(exc) if isinstance(exc, ConfigError)
+                    else "Seatbelt rejected the profile or failed before bootstrap readiness."
+                )
+                raise ConfigError(
+                    f"{reason} (exit {child.returncode}, stderr tail: {detail!a})"
+                ) from exc
+            except BaseException:
                 await child.terminate_process_group()
-                if isinstance(exc, (TimeoutError, asyncio.IncompleteReadError)):
-                    raise ConfigError(
-                        "Seatbelt rejected the profile or failed before bootstrap readiness."
-                    ) from exc
                 raise
             return child
         return await _spawn(

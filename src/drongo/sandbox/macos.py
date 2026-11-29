@@ -21,7 +21,8 @@ SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
 _BOOTSTRAP = Path("/bin/bash")
 # The byte is consumed by the launcher, before MCP framing begins.
 SEATBELT_READY = b"\0"
-_BOOTSTRAP_COMMAND = r"""printf '\000' || exit 125; exec "$@" """
+_BOOTSTRAP_COMMAND = r"""if ! [[ -x "$1" ]]; then printf 'Seatbelt bootstrap: upstream is not executable\n' >&2; exit 126; fi
+printf '\000' || exit 125; exec "$@" """
 _SYSTEM_READ = (
     "/System/Library",
     "/System/Volumes/Preboot/Cryptexes/OS/System/Library",
@@ -163,6 +164,7 @@ def compile_seatbelt(
         readonly.update(
             _canonical(Path(path)) for path in _SYSTEM_READ if Path(path).exists()
         )
+        executable_mappings = readonly.copy()
         if workspace_bound:
             workspace = _canonical(_path("${WORKSPACE}", context), strict=True)
             if workspace == Path("/") or any(
@@ -184,6 +186,8 @@ def compile_seatbelt(
         ]
         for path in sorted({launcher, binary}):
             rules.append(_path_rule("allow", "process-exec", path, recursive=False))
+        for path in sorted(executable_mappings):
+            rules.append(_path_rule("allow", "file-map-executable", path, recursive=path.is_dir()))
         if policy.network == "outbound":
             readonly.update(
                 _canonical(Path(path)) for path in _NETWORK_READ if Path(path).exists()
@@ -223,7 +227,7 @@ def compile_seatbelt(
         # Denials follow all allowances, including runtime and read/write ancestors.
         for path in sorted(protected):
             rules.append(
-                _path_rule("deny", "file-read* file-write*", path, recursive=True)
+                _path_rule("deny", "file-read* file-write* file-map-executable", path, recursive=True)
             )
             rules.append(_path_rule("deny", "process-exec", path, recursive=True))
         return "\n".join(rules) + "\n"

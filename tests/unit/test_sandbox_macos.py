@@ -92,10 +92,12 @@ def test_seatbelt_compiles_precise_grants_and_protection(tmp_path):
         writable / "blocked",
     ):
         assert (
-            f"(deny file-read* file-write* (literal {json.dumps(str(path))})" in profile
+            f"(deny file-read* file-write* file-map-executable (literal {json.dumps(str(path))})" in profile
         )
     control = json.dumps(str(writable / "control"))
     assert f"(deny file-write-unlink (literal {control}))" in profile
+    assert f'(allow file-map-executable (literal {json.dumps(str(Path(sys.executable).resolve()))}))' in profile
+    assert f"(allow file-map-executable (literal {quoted})" not in profile
     assert "network-outbound" not in profile
     assert "M24_SECRET_NAME" not in profile
     assert '(allow process-exec (literal "/"))' not in profile
@@ -169,7 +171,12 @@ async def test_seatbelt_profile_lifetime_across_launch_outcomes(
             raise OSError("test spawn error")
         if outcome == "invalid":
             assert filename.read_text() == "(invalid-test-policy)"
-            command = (sys.executable, "-c", "raise SystemExit(65)")
+            command = (
+                sys.executable, "-c",
+                ("import os, sys; print('sandbox-exec: invalid policy', file=sys.stderr); "
+                 "print(os.environ['M24_TEST_SECRET'], os.environ['HOME'], file=sys.stderr); "
+                 "raise SystemExit(65)"),
+            )
         elif outcome == "cancelled":
             command = (sys.executable, "-c", "import time; time.sleep(15)")
         else:
@@ -205,8 +212,14 @@ async def test_seatbelt_profile_lifetime_across_launch_outcomes(
             await task
         assert children[0].returncode is not None
     else:
-        with pytest.raises(ConfigError, match="Seatbelt"):
+        with pytest.raises(ConfigError, match="Seatbelt") as failure:
             await task
+        if outcome == "invalid":
+            diagnostic = str(failure.value)
+            assert "sandbox-exec: invalid policy" in diagnostic
+            assert "65" in diagnostic
+            assert credential not in diagnostic
+            assert "/tmp" not in diagnostic
     assert len(files) == 1 and not files[0].parent.exists()
 
 
