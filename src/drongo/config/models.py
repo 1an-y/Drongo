@@ -9,6 +9,7 @@ from pathlib import Path
 from drongo.config.paths import expand_placeholders
 from drongo.policy import EffectivePolicy, ProfilePolicy
 from drongo.policy.parameters import ParamRule
+from drongo.policy.targets import TargetRule
 
 #: Remote upstream transports (SPEC-v0.3 §2.1). stdio remains the default.
 REMOTE_TRANSPORTS: frozenset[str] = frozenset({"streamable_http", "sse"})
@@ -123,6 +124,8 @@ class ProfileConfig:
     require_approval: tuple[str, ...] = ()
     discovery_mode: str = "eager"
     param_rules: tuple[ParamRule, ...] = ()
+    resource_rules: tuple[TargetRule, ...] = ()
+    prompt_rules: tuple[TargetRule, ...] = ()
 
     def to_policy(self) -> ProfilePolicy:
         return ProfilePolicy(
@@ -132,6 +135,8 @@ class ProfileConfig:
             deny=self.deny,
             require_approval=self.require_approval,
             param_rules=self.param_rules,
+            resource_rules=self.resource_rules,
+            prompt_rules=self.prompt_rules,
         )
 
 
@@ -169,6 +174,8 @@ class DrongoConfig:
     profiles: dict[str, ProfileConfig]
     clients: dict[str, ClientConfig]
     daemon: DaemonConfig = field(default_factory=DaemonConfig)
+    resource_rules: tuple[TargetRule, ...] = ()
+    prompt_rules: tuple[TargetRule, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +186,8 @@ class WorkspaceConfig:
     extra_deny: tuple[str, ...]
     extra_require_approval: tuple[str, ...] = ()
     extra_param_rules: tuple[ParamRule, ...] = ()
+    extra_resource_rules: tuple[TargetRule, ...] = ()
+    extra_prompt_rules: tuple[TargetRule, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

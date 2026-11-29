@@ -39,6 +39,7 @@ from drongo.config.paths import (
 )
 from drongo.policy import validate_pattern
 from drongo.policy.parameters import ParamRule, normalize_host
+from drongo.policy.targets import TargetRule
 
 SUPPORTED_SCHEMA_VERSION = "0.1"
 SUPPORTED_LIST_CHANGED_MODES = frozenset({"strict", "reverify"})
@@ -807,6 +808,46 @@ def _parse_param_operand(operator: str, value: Any, *, field: str) -> Any:
     raise ConfigError(f"Field '{field}' has an invalid operator or operand.")
 
 
+def _parse_target_rules(raw: Any, *, field: str, resource: bool,
+                        tightening: bool = False) -> tuple[TargetRule, ...]:
+    if not isinstance(raw, list):
+        raise ConfigError(f"Field '{field}' must be a list.")
+    required = frozenset({"name", "server", "target", "decision"})
+    rules: dict[str, TargetRule] = {}
+    for index, entry in enumerate(raw):
+        location = f"{field}[{index}]"
+        rule = _require_mapping(entry, field_name=location)
+        _require_keys(rule, required, field_name=location)
+        _reject_unknown_keys(rule, required | {"assertions"}, field_name=location)
+        name = _require_non_empty_str(rule["name"], field_name=f"{location}.name")
+        server = _require_non_empty_str(rule["server"], field_name=f"{location}.server")
+        target = _require_non_empty_str(rule["target"], field_name=f"{location}.target")
+        decision = _require_str(rule["decision"], field_name=f"{location}.decision")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) or name in rules:
+            raise ConfigError(f"Field '{location}.name' must be a unique rule identifier.")
+        if not re.fullmatch(r"(?:\*|[A-Za-z0-9_-]+)", server) or any(ord(c) < 32 for c in target):
+            raise ConfigError(f"Field '{location}' has an invalid server or target selector.")
+        allowed = {"DENY", "REQUIRE_APPROVAL"} if tightening else {"DENY", "REQUIRE_APPROVAL", "ALLOW"}
+        if decision not in allowed:
+            raise ConfigError(f"Field '{location}.decision' must be one of {sorted(allowed)}.")
+        checks = rule.get("assertions", [])
+        if not isinstance(checks, list):
+            raise ConfigError(f"Field '{location}.assertions' must be a list.")
+        normalized = []
+        for number, check in enumerate(checks):
+            check_field = f"{location}.assertions[{number}]"
+            check = _require_mapping(check, field_name=check_field)
+            _reject_unknown_keys(check, frozenset({"argument", "operator", "value"}), field_name=check_field)
+            normalized.append({**check, "name": str(number), "tool": "*", "on_failure": "deny"})
+        assertions = _parse_param_rules(normalized, field=f"{location}.assertions")
+        valid_paths = {("uri",), ("scheme",), ("host",), ("path",), ("server",)} if resource else {("name",), ("server",)}
+        for check in assertions:
+            if check.argument not in valid_paths and (resource or len(check.argument) != 2 or check.argument[0] != "arguments"):
+                raise ConfigError(f"Field '{location}.assertions' references an unsupported argument.")
+        rules[name] = TargetRule(name, server, target, decision, assertions)
+    return tuple(rules.values())
+
+
 def _parse_profile(
     name: str,
     raw_profile: Any,
@@ -818,7 +859,7 @@ def _parse_profile(
     field = f"profiles.{name}"
     pmap = _require_mapping(raw_profile, field_name=field)
     allowed = frozenset(
-        {"description", "servers", "allow", "deny", "require_approval", "discovery_mode", "param_rules"}
+        {"description", "servers", "allow", "deny", "require_approval", "discovery_mode", "param_rules", "resource_rules", "prompt_rules"}
     )
     required = frozenset({"servers", "allow", "deny"})
     _reject_unknown_keys(pmap, allowed, field_name=field)
@@ -865,6 +906,8 @@ def _parse_profile(
         ),
         discovery_mode=discovery_mode,
         param_rules=_parse_param_rules(pmap.get("param_rules", []), field=f"{field}.param_rules"),
+        resource_rules=_parse_target_rules(pmap.get("resource_rules", []), field=f"{field}.resource_rules", resource=True),
+        prompt_rules=_parse_target_rules(pmap.get("prompt_rules", []), field=f"{field}.prompt_rules", resource=False),
     )
 
 
@@ -929,7 +972,7 @@ def load_config(
     """Strictly parse and validate drongo.yaml without eagerly resolving secret values."""
     root = _load_yaml_mapping(config_path)
     allowed_top = frozenset(
-        {"schema_version", "defaults", "servers", "profiles", "clients", "daemon"}
+        {"schema_version", "defaults", "servers", "profiles", "clients", "daemon", "resource_rules", "prompt_rules"}
     )
     required_top = frozenset({"schema_version", "defaults", "servers", "profiles"})
     _reject_unknown_keys(root, allowed_top, field_name="root")
@@ -985,6 +1028,8 @@ def load_config(
         profiles=profiles,
         clients=clients,
         daemon=daemon,
+        resource_rules=_parse_target_rules(root.get("resource_rules", []), field="resource_rules", resource=True),
+        prompt_rules=_parse_target_rules(root.get("prompt_rules", []), field="prompt_rules", resource=False),
     )
 
 
@@ -1040,7 +1085,7 @@ def load_workspace_config(path: Path) -> WorkspaceConfig:
         )
 
     allowed = frozenset({
-        "schema_version", "profile", "extra_deny", "extra_require_approval", "extra_param_rules",
+        "schema_version", "profile", "extra_deny", "extra_require_approval", "extra_param_rules", "extra_resource_rules", "extra_prompt_rules",
     })
     _reject_unknown_keys(root, allowed, field_name=str(path))
     _require_keys(root, frozenset({"schema_version"}), field_name=str(path))
@@ -1066,4 +1111,6 @@ def load_workspace_config(path: Path) -> WorkspaceConfig:
         extra_param_rules=_parse_param_rules(
             root.get("extra_param_rules", []), field="extra_param_rules"
         ),
+        extra_resource_rules=_parse_target_rules(root.get("extra_resource_rules", []), field="extra_resource_rules", resource=True, tightening=True),
+        extra_prompt_rules=_parse_target_rules(root.get("extra_prompt_rules", []), field="extra_prompt_rules", resource=False, tightening=True),
     )

@@ -7,6 +7,7 @@ from enum import Enum
 
 from drongo.policy.glob import match_tool_pattern
 from drongo.policy.parameters import ParamRule, assertion
+from drongo.policy.targets import TargetRule, matching_rules, target_operands
 
 
 class DecisionAction(str, Enum):
@@ -37,6 +38,8 @@ class ProfilePolicy:
     deny: tuple[str, ...]
     require_approval: tuple[str, ...] = ()
     param_rules: tuple[ParamRule, ...] = ()
+    resource_rules: tuple[TargetRule, ...] = ()
+    prompt_rules: tuple[TargetRule, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +52,10 @@ class EffectivePolicy:
     extra_deny: tuple[str, ...] = ()
     extra_require_approval: tuple[str, ...] = ()
     extra_param_rules: tuple[ParamRule, ...] = ()
+    resource_rules: tuple[TargetRule, ...] = ()
+    prompt_rules: tuple[TargetRule, ...] = ()
+    extra_resource_rules: tuple[TargetRule, ...] = ()
+    extra_prompt_rules: tuple[TargetRule, ...] = ()
 
     @property
     def effective_servers(self) -> frozenset[str]:
@@ -238,3 +245,32 @@ class PolicyEngine:
             if evaluate_effective(effective, server, name).action
             is not DecisionAction.DENY
         ]
+
+
+def evaluate_target(effective: EffectivePolicy, method: str, server: str, params: object,
+                    workspace: str) -> tuple[DecisionAction, str | None, tuple[TargetRule, ...]]:
+    """Return the decision, canonical identity and matched rule material."""
+    operands = target_operands(method, server, params)
+    if operands is None or server not in effective.effective_servers:
+        return DecisionAction.DENY, None, ()
+    target, values = operands
+    resource = method == "resources/read"
+    field = "resource_rules" if resource else "prompt_rules"
+    extra = effective.extra_resource_rules if resource else effective.extra_prompt_rules
+    profiles = (effective.user_profile, effective.workspace_profile)
+    global_rules = getattr(effective, field)
+    caps = ([global_rules] if global_rules else [])
+    for profile in profiles:
+        if profile is not None and (not global_rules or getattr(profile, field)):
+            caps.append(getattr(profile, field))
+    matched = [matching_rules(rules, server, target) for rules in caps]
+    if not matched or not all(matched):
+        return DecisionAction.DENY, target, ()
+    rules = tuple(rule for layer in matched for rule in layer) + matching_rules(extra, server, target)
+    if any(rule.decision == "DENY" or any(
+        assertion(check, values, workspace) is not True for check in rule.assertions
+    ) for rule in rules):
+        return DecisionAction.DENY, target, rules
+    if any(rule.decision == "REQUIRE_APPROVAL" for rule in rules):
+        return DecisionAction.REQUIRE_APPROVAL, target, rules
+    return DecisionAction.ALLOW, target, rules

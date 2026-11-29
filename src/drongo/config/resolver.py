@@ -89,6 +89,10 @@ def resolve_effective_policy(
         extra_deny=ws_config.extra_deny if ws_config else (),
         extra_require_approval=ws_config.extra_require_approval if ws_config else (),
         extra_param_rules=ws_config.extra_param_rules if ws_config else (),
+        resource_rules=config.resource_rules,
+        prompt_rules=config.prompt_rules,
+        extra_resource_rules=ws_config.extra_resource_rules if ws_config else (),
+        extra_prompt_rules=ws_config.extra_prompt_rules if ws_config else (),
     )
 
     return ResolvedEffectiveConfig(

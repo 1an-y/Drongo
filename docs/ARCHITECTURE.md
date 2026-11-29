@@ -139,3 +139,7 @@ OAuth 网络调用由 `transport/` 执行，CLI 组装配置和存储回调。`s
 ## v1.1.0 审计查询与紧急冻结
 
 CLI 读取 JSONL 审计流并将 UNKNOWN 数从 SQLite 单独读取。daemon 的本地 UDS 承载控制请求，SQLite 保存全局冻结状态。派发和租约签发检查冻结状态，进程回收沿用现有池与沙箱机制。见 [ADR-015](adr/ADR-015-audit-cli-and-emergency-freeze.md)。
+
+## v1.2.0 资源与提示词
+
+`policy/` 解析纯词法 URI 和提示词参数。运行时对两类请求复用审批、租约、执行账本和出口脱敏，以带类型目标身份隔离各请求种类。字段和状态语义见 [ADR-016](adr/ADR-016-resource-and-prompt-governance.md)。
