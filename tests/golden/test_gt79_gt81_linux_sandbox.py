@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import socket
 import sys
@@ -21,9 +22,13 @@ from drongo.sandbox import linux
 
 @pytest.fixture
 async def bwrap_ready():
+    if sys.platform != "linux":
+        pytest.skip("requires Linux bubblewrap")
     try:
         return await linux.probe_bwrap("none")
     except ConfigError as exc:
+        if os.environ.get("DRONGO_CI_REQUIRE_SANDBOX") == "1":
+            pytest.fail(str(exc))
         pytest.skip(str(exc))
 
 

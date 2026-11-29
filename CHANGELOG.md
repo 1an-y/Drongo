@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.0]
+
+- **M22.** Added opt-in stdio sandbox policies, a global `require_sandbox` gate, and normalized sandbox declarations in L1. Existing unsandboxed locks retain their hashes.
+- **M23.** Added Linux bubblewrap isolation for filesystem mounts, processes and network access, with sensitive paths hidden by default and fail-closed startup.
+- **M24.** Added macOS Seatbelt support with default-deny profiles and private, credential-free temporary policy files.
+- **M25.** Bound pooled sandbox instances to workspace identity, added backend diagnostics through `doctor` and `verify`, and integrated sandbox lifecycle cleanup with the daemon.
+- **M26.** Completed GT-76 through GT-90, including v0.4 ledger and lease compatibility, concurrent workspace isolation, lexical versus kernel path checks and crash recovery. CI requires the native sandbox backend on Linux and macOS and tests Python 3.12 and 3.13.
+
 ## [0.4.0]
 
 - **M17.** Added v0.4 configuration for parameter rules, workspace restrictions, lease limits, and client adapter identifiers.
@@ -36,6 +44,7 @@
 - Client import with secret references and redacted integrity and sync plans. `sync` defaults to all enabled clients and reports launch fields it clears during explicit adoption.
 - Apache-2.0 packaging, Linux and macOS CI on Python 3.12 and 3.13, isolated wheel smoke tests, and Trusted Publishing workflows for TestPyPI and PyPI.
 
+[0.5.0]: https://github.com/1an-y/Drongo/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/1an-y/Drongo/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/1an-y/Drongo/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/1an-y/Drongo/compare/v0.1.0...v0.2.0

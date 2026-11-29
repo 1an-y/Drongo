@@ -25,6 +25,8 @@ expected="$("$python" -I -c 'from importlib.metadata import version; from drongo
 
 "$drongo" --help
 "$drongo" daemon --help
+"$drongo" doctor --help
+"$drongo" verify --help
 "$drongo" approve --help
 "$drongo" sync --help
 "$drongo" state --help

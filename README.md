@@ -194,6 +194,32 @@ Drongo supports stdio and loopback HTTP endpoint entries for Codex, Claude Code,
 - **Progressive discovery.** Set `discovery_mode: progressive` on the Profile and explicitly allow `drongo.*` or the individual discovery tools. The client sees the permitted search and describe tools. Drongo still verifies all upstream tool definitions and capabilities. `drongo tokens` compares the eager and progressive definition budgets.
 - **HTTP endpoint sync.** Enable `daemon.http`, then pass the loopback origin to `drongo sync --endpoint` or `drongo plan --endpoint`. The generated entries carry the daemon address and any required transport type. Configure the Bearer token from `${DRONGO_STATE_DIR}/drongod.token` separately in the client. Sync leaves the plaintext token out of client configuration and plan output.
 
+## OS process sandbox (v0.5.0)
+
+Enable `sandbox` on a local stdio server to confine the probe and live process, including daemon-pooled launches. Linux uses the system `bubblewrap` with PID, mount and network namespaces. macOS uses `/usr/bin/sandbox-exec` with a default-deny Seatbelt profile. An enabled sandbox fails closed when the backend is unavailable or the policy cannot be applied. Set `defaults.require_sandbox: true` to require an explicit sandbox on every local stdio server.
+
+```yaml
+servers:
+  filesystem:
+    command: /usr/local/bin/mcp-filesystem
+    args: ["${WORKSPACE}"]
+    isolation: per-workspace
+    integrity:
+      guarantee: dev_unpinned
+    sandbox:
+      enabled: true
+      network: none
+      rw_paths: ["${WORKSPACE}/output"]
+```
+
+Create the `output` directory before starting the server. The workspace is available read-only outside explicit writable paths. Drongo protects its own config and state directories and the user's `.ssh`, `.gnupg` and `.aws` trees. Use `network: outbound` for servers that need outbound connections. The normalized sandbox declaration is part of L1, so review the change before reauthorizing and relocking the server. See the [v0.5 specification](docs/SPEC-v0.5.md) for supported paths, isolation levels and environment settings.
+
+```bash
+drongo doctor
+```
+
+`doctor` reports platform support, the backend capability check and each enabled server's network and isolation settings without starting any configured upstream. It exits with status `3` if a required backend is unavailable.
+
 ## Architecture and boundaries
 
 - **Unify.** The control plane manages user configuration, workspace trust, lockfiles, and client sync. Client entries launch `drongo wrap <server>` by default. HTTP endpoint mode points them at `drongod`. Each workspace policy is bounded by the user's configured permissions.
@@ -202,9 +228,8 @@ Drongo supports stdio and loopback HTTP endpoint entries for Codex, Claude Code,
 
 ### Explicit Non-Guarantees
 
-- `path_under` compares normalized path segments. Symlinks, hard links, mounts and upstream path resolution can change the actual target. Use filesystem permissions or an OS sandbox for execution-time confinement.
-
-- v0.1 does **not** provide an OS process sandbox. An upstream server runs as your user and can access files and the network with your account's permissions.
+- `path_under` is a lexical check with no filesystem I/O. Symlinks, hard links, mounts and upstream path resolution can change the actual target. Runtime confinement depends on the enabled OS sandbox, filesystem permissions and the resources explicitly granted to the process.
+- On macOS, the Seatbelt supervisor reclaims the upstream process group. Descendants that deliberately create a new group or call `setsid` can escape group cleanup. A `SIGKILL` between the creation of the temporary `.sb` file and supervisor startup can leave the `0600` profile behind. It contains policy rules and no secret values.
 - `version_pinned` covers the declared package version. It does **not** pin transitive dependencies or certify the package's code.
 - Online probes by `plan`, `lock`, and `verify` execute upstream code. Drongo requires trust for probing. Review the command before authorizing it with `drongo trust server`.
 - Client sync uses atomic replacement per file and a recovery journal across files. Other applications can still edit those files independently.
@@ -216,7 +241,7 @@ Drongo supports stdio and loopback HTTP endpoint entries for Codex, Claude Code,
 
 ## Documentation
 
-- [Technical specification](docs/SPEC-v0.1.md), [v0.2 increment](docs/SPEC-v0.2.md), [v0.3 increment](docs/SPEC-v0.3.md), and [v0.4 increment](docs/SPEC-v0.4.md)
+- [Technical specification](docs/SPEC-v0.1.md), [v0.2 increment](docs/SPEC-v0.2.md), [v0.3 increment](docs/SPEC-v0.3.md), [v0.4 increment](docs/SPEC-v0.4.md), and [v0.5 increment](docs/SPEC-v0.5.md)
 - [Architecture](docs/ARCHITECTURE.md) and [threat model](docs/THREAT_MODEL.md)
 - [Acceptance tests](docs/ACCEPTANCE_TESTS.md)
 - [Changelog](CHANGELOG.md)

@@ -16,19 +16,9 @@ import yaml
 from conftest import MOCK_MCP, error_code, lock_for_wrap, wait_until, wrapped
 from daemon_gt_helpers import running_daemon
 
-from drongo.config import ConfigError
-from drongo.process import probe_sandbox
 from drongo.runtime import RuntimeState
 from drongo.storage import SQLiteWALStateStore
 from drongo.transport.daemon_link import SOCKET_FILENAME, encode_control, split_frame
-
-
-@pytest.fixture
-async def sandbox_backend():
-    try:
-        return await probe_sandbox("none")
-    except ConfigError as exc:
-        pytest.skip(str(exc))
 
 
 def configure(sandbox, *, extra_args=(), secrets=None, isolation="per-workspace"):

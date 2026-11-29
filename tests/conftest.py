@@ -425,6 +425,19 @@ def sandbox(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pyt
     return box
 
 
+@pytest.fixture
+async def sandbox_backend():
+    from drongo.config import ConfigError
+    from drongo.process import probe_sandbox
+
+    try:
+        return await probe_sandbox("none")
+    except ConfigError as exc:
+        if os.environ.get("DRONGO_CI_REQUIRE_SANDBOX") == "1":
+            pytest.fail(str(exc))
+        pytest.skip(str(exc))
+
+
 @dataclass(frozen=True, slots=True)
 class Spawn:
     """One subprocess start observed by the spawn_log fixture."""
@@ -605,7 +618,7 @@ class WrapSession:
 
 async def start_wrap(
     sandbox: DrongoSandbox, *, server: str = "mock", profile: str | None = None,
-    daemon_mode: str = "auto",
+    daemon_mode: str = "auto", cwd: Path | None = None,
 ) -> WrapSession:
     """Start `drongo wrap` in-process with a socketpair standing in for the client's stdio."""
     client_sock, proxy_sock = socket.socketpair()
@@ -620,6 +633,7 @@ async def start_wrap(
             env=sandbox.env,
             server_name=server,
             profile=profile,
+            cwd=cwd,
             client_reader=StdioFrameReader(proxy_raw_reader),
             client_writer=StdioFrameWriter(proxy_raw_writer),
             session_observer=sessions.append,
@@ -640,10 +654,10 @@ async def start_wrap(
 @asynccontextmanager
 async def wrapped(
     sandbox: DrongoSandbox, *, server: str = "mock", profile: str | None = None,
-    daemon_mode: str = "auto",
+    daemon_mode: str = "auto", cwd: Path | None = None,
 ):
     """Start wrap, yield the client-side session, and always close it and collect the exit code."""
-    proxy = await start_wrap(sandbox, server=server, profile=profile, daemon_mode=daemon_mode)
+    proxy = await start_wrap(sandbox, server=server, profile=profile, daemon_mode=daemon_mode, cwd=cwd)
     try:
         yield proxy
     finally:

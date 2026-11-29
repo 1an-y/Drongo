@@ -24,6 +24,7 @@ jobs:
         python: ['3.12', '3.13']
     env:
       UV_PYTHON: ${{ matrix.python }}
+      DRONGO_CI_REQUIRE_SANDBOX: '1'
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -33,6 +34,28 @@ jobs:
           version: '0.12.5'
           enable-cache: false
       - run: uv python install "$UV_PYTHON"
+      - name: Prepare Linux bubblewrap and user namespaces
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y bubblewrap
+          # Ubuntu's package can predate the open-descriptor bind options.
+          bwrap_help=$(/usr/bin/bwrap --help)
+          if [[ "$bwrap_help" != *--ro-bind-fd* || "$bwrap_help" != *--bind-fd* || "$bwrap_help" != *--disable-userns* ]]; then
+            sudo apt-get install -y meson ninja-build libcap-dev pkg-config
+            source_dir=$(mktemp -d)
+            curl --fail --silent --show-error --location -o "$source_dir/bubblewrap.tar.xz" https://github.com/containers/bubblewrap/releases/download/v0.13.1/bubblewrap-0.13.1.tar.xz
+            printf '%s  %s\n' 0e85c8702248b8dd64144f594147553650cdd0e4c951690345faace79c217c4d "$source_dir/bubblewrap.tar.xz" | sha256sum --check
+            tar -xJf "$source_dir/bubblewrap.tar.xz" -C "$source_dir"
+            meson setup "$source_dir/build" "$source_dir/bubblewrap-0.13.1" --wrap-mode=nofallback -Dtests=false -Dman=disabled -Dselinux=disabled -Dbash_completion=disabled -Dzsh_completion=disabled
+            meson compile -C "$source_dir/build"
+            sudo install -o root -g root -m 0755 "$source_dir/build/bwrap" /usr/bin/bwrap
+          fi
+          if [[ $(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true) == 1 ]]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          /usr/bin/bwrap --version
+      - name: Require the native sandbox backend
+        run: uv run --locked python -c 'import asyncio; from drongo.process import probe_sandbox; print(asyncio.run(probe_sandbox("none")))'
       - run: uv run --locked python scripts/check_dependencies.py
       - name: Run the full suite with short Unix socket paths
         run: |
