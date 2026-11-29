@@ -21,8 +21,9 @@ SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
 _BOOTSTRAP = Path("/bin/bash")
 # The byte is consumed by the launcher, before MCP framing begins.
 SEATBELT_READY = b"\0"
-_BOOTSTRAP_COMMAND = r"""if ! [[ -x "$1" ]]; then printf 'Seatbelt bootstrap: upstream is not executable\n' >&2; exit 126; fi
-printf '\000' || exit 125; exec "$@" """
+_BOOTSTRAP_COMMAND = r"""if ! [[ -r "$2" ]]; then printf 'Seatbelt bootstrap: resolved upstream is not readable\n' >&2; exit 126; fi
+original=$1; shift
+printf '\000' || exit 125; exec -a "$original" "$@" """
 _SYSTEM_READ = (
     "/System/Library",
     "/Library/Apple/System/Library",
@@ -142,12 +143,13 @@ def compile_seatbelt(
     context: Mapping[str, str],
     drongo_home: Path,
     workspace_bound: bool,
+    resolved_executable: Path | None = None,
 ) -> str:
     """Serialize only resource paths and policy. Process environment is not an input."""
     if policy.network not in {"none", "outbound"}:
         raise ConfigError("Unknown Seatbelt network mode.")
     try:
-        binary = _canonical(executable, strict=True)
+        binary = resolved_executable or _canonical(executable, strict=True)
         launcher = _canonical(_BOOTSTRAP, strict=True)
         home = _path("${HOME}", context)
         state = _path("${DRONGO_STATE_DIR}", context)
@@ -167,7 +169,12 @@ def compile_seatbelt(
         ):
             raise ConfigError("Seatbelt executable falls under a protected path.")
 
-        readonly = runtime_paths(executable, binary) | {binary, launcher}
+        binaries = {binary, launcher}
+        binaries |= {_protected_identity(path) for path in binaries}
+        if any(path.is_relative_to(root) for path in binaries for root in protected):
+            raise ConfigError("Seatbelt executable falls under a protected path.")
+        runtime = runtime_paths(executable, binary) | binaries
+        readonly = runtime | {_protected_identity(path) for path in runtime}
         readonly.update(
             _canonical(Path(path)) for path in _SYSTEM_READ if Path(path).exists()
         )
@@ -195,7 +202,7 @@ def compile_seatbelt(
             # libignition opens the root vnode before looking up the shared cache.
             '(allow file-read-data (literal "/"))',
         ]
-        for path in sorted({launcher, binary}):
+        for path in sorted(binaries):
             rules.append(_path_rule("allow", "process-exec", path, recursive=False))
         for path in sorted(executable_mappings):
             rules.append(_path_rule("allow", "file-map-executable", path, recursive=path.is_dir()))
@@ -329,12 +336,17 @@ def seatbelt_launch(
     if located is None:
         raise ConfigError(f"Cannot resolve sandbox command '{command}'.")
     executable = Path(os.path.normpath(located))
+    try:
+        binary = _canonical(executable, strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ConfigError("Cannot resolve the Seatbelt upstream executable.") from exc
     profile = compile_seatbelt(
         policy,
         executable,
         context=context,
         drongo_home=drongo_home,
         workspace_bound=workspace_bound,
+        resolved_executable=binary,
     )
     try:
         with tempfile.TemporaryDirectory(prefix="drongo-seatbelt-") as directory:
@@ -358,6 +370,7 @@ def seatbelt_launch(
                 _BOOTSTRAP_COMMAND,
                 "drongo-seatbelt",
                 str(executable),
+                str(binary),
                 *args,
             )
     except OSError as exc:

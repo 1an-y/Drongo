@@ -6,6 +6,8 @@ import asyncio
 import json
 import stat
 import sys
+import venv
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -137,8 +139,6 @@ async def test_seatbelt_missing_backend_fails_before_spawn(tmp_path, monkeypatch
     "override", ["DYLD_INSERT_LIBRARIES", "BASH_ENV", "BASH_FUNC_printf%%"]
 )
 def test_seatbelt_forbids_bootstrap_environment_overrides(monkeypatch, override):
-    from dataclasses import replace
-
     monkeypatch.setattr(env, "platform", "darwin")
     server = replace(_server(), env={override: "/synthetic/config"})
     with pytest.raises(ConfigError, match="loader or bootstrap"):
@@ -225,6 +225,31 @@ async def test_seatbelt_profile_lifetime_across_launch_outcomes(
             assert credential not in diagnostic
             assert "/tmp" not in diagnostic
     assert len(files) == 1 and not files[0].parent.exists()
+
+
+async def test_seatbelt_bootstrap_preserves_virtualenv_entrypoint(tmp_path, monkeypatch):
+    monkeypatch.setattr(dispatch, "platform", "darwin")
+    monkeypatch.setattr(macos, "SANDBOX_EXEC", Path("/bin/sh"))
+    virtualenv = tmp_path / "virtualenv"
+    venv.EnvBuilder(symlinks=True).create(virtualenv)
+    executable = virtualenv / "bin/python"
+
+    async def simulate_backend(argv, launch_env, cwd):
+        assert argv[-4:-2] == (str(executable), str(executable.resolve()))
+        profile = Path(argv[2]).read_text()
+        assert f'(allow process-exec (literal {json.dumps(str(executable.resolve()))}))' in profile
+        assert f'(allow process-exec (literal {json.dumps(str(executable))}))' not in profile
+        return await manager._spawn(argv[3:], launch_env, cwd, manager.SUBPROCESS_STREAM_LIMIT)
+
+    monkeypatch.setattr(manager, "_spawn_seatbelt", simulate_backend)
+    server = replace(_server("import sys; print(sys.prefix)"), command=str(executable))
+    child = await spawn_server_stdio(server, host_env={}, cwd=tmp_path, secrets={})
+    try:
+        stdout, stderr = await asyncio.wait_for(child.proc.communicate(), timeout=5)
+        assert child.returncode == 0, stderr.decode()
+        assert Path(stdout.decode().strip()).resolve() == virtualenv.resolve()
+    finally:
+        await child.terminate_process_group()
 
 
 async def test_unsupported_platform_never_spawns(tmp_path, monkeypatch):
