@@ -8,6 +8,7 @@ import json
 import os
 import re
 import signal
+import socket
 import sys
 import time
 from collections.abc import Awaitable, Mapping, Sequence
@@ -199,6 +200,30 @@ async def spawn_server_stdio(
     if policy is None or not policy.enabled:
         return await _spawn((command, *args), launch_env, cwd, SUBPROCESS_STREAM_LIMIT)
 
+    if policy.seccomp is None:
+        return await _spawn_sandboxed(server, command, args, context, launch_env, cwd, host_env)
+    receiver, sender = socket.socketpair()
+    with receiver, sender:
+        receiver.setblocking(False)
+        child = await _spawn_sandboxed(server, command, args, context, launch_env, cwd, host_env,
+                                       ready_fd=sender.fileno())
+        sender.close()
+        try:
+            async with asyncio.timeout(5):
+                if await asyncio.get_running_loop().sock_recv(receiver, 1) != b"1":
+                    raise ConfigError("Linux sandbox failed before Seccomp readiness.")
+        except BaseException as exc:
+            await child.terminate_process_group()
+            if isinstance(exc, (OSError, TimeoutError)):
+                raise ConfigError("Linux sandbox failed before Seccomp readiness.") from exc
+            raise
+        return child
+
+
+async def _spawn_sandboxed(server, command, args, context, launch_env, cwd, host_env,
+                           *, ready_fd: int | None = None) -> ManagedProcess:
+    policy = server.sandbox
+    assert policy is not None
     async with prepare_sandbox(
         policy,
         command,
@@ -208,6 +233,7 @@ async def spawn_server_stdio(
         cwd=cwd,
         drongo_home=resolve_drongo_home(host_env),
         workspace_bound=server.isolation not in {"per-profile", "shared"},
+        ready_fd=ready_fd,
     ) as launch:
         if launch.ready:
             try:

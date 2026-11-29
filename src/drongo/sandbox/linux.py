@@ -15,7 +15,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from drongo.config import ConfigError, SandboxConfig, expand_placeholders
+from drongo.config import ConfigError, SandboxConfig, SeccompPolicy, expand_placeholders
 from drongo.sandbox.paths import runtime_paths
 
 BWRAP = Path("/usr/bin/bwrap")
@@ -48,8 +48,17 @@ _NATIVE_SYSCALLS = {
 _MOUNTINFO_ESCAPE = re.compile(r"\\([0-7]{3})")
 
 
+_SECCOMP_READY = """
+import os, sys
+ready_fd = int(sys.argv[1])
+os.write(ready_fd, b"1")
+os.close(ready_fd)
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+
+
 @contextmanager
-def _socket_filter(network: str) -> Iterator[int]:
+def _socket_filter(network: str, seccomp: SeccompPolicy | None = None) -> Iterator[int]:
     """Keep filesystem UNIX sockets from bridging the host network namespace."""
     abi = _NATIVE_SYSCALLS.get(platform.machine())
     if abi is None:
@@ -59,6 +68,14 @@ def _socket_filter(network: str) -> Iterator[int]:
     audit_arch, socket_syscall, socketpair_syscall, bind_syscall, listen_syscall = abi
     allow, deny = 0x7FFF0000, 0x00050000 | errno.EPERM
     load, equal, at_least, ret = 0x20, 0x15, 0x35, 0x06
+    try:
+        syscalls = seccomp.numbers(platform.machine()) if seccomp is not None else ()
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+    syscall_denials = tuple(
+        instruction for number in syscalls
+        for instruction in ((equal, 0, 1, number), (ret, 0, 0, deny))
+    )
     reject_listeners = (
         (
             (equal, 0, 1, bind_syscall),
@@ -74,6 +91,7 @@ def _socket_filter(network: str) -> Iterator[int]:
         (equal, 1, 0, audit_arch),
         (ret, 0, 0, deny),  # Reject compat ABIs.
         (load, 0, 0, 0),  # seccomp_data.nr
+        *syscall_denials,
         *reject_listeners,
         (at_least, 11, 0, 1 << 30),  # Reject x32 syscall numbers.
         (equal, 10, 0, 425),  # io_uring_setup can submit socket operations.
@@ -118,7 +136,7 @@ def _namespace_args(network: str) -> tuple[str, ...]:
     return (*flags, "--unshare-net") if network == "none" else flags
 
 
-async def probe_bwrap(network: str) -> str:
+async def probe_bwrap(network: str, seccomp: SeccompPolicy | None = None) -> str:
     """Verify the system backend can actually enter the required namespaces."""
     if sys.platform != "linux":
         raise ConfigError(
@@ -142,7 +160,7 @@ async def probe_bwrap(network: str) -> str:
             mounts.extend(("--ro-bind", directory, directory))
     try:
         with ExitStack() as stack:
-            filter_fd = stack.enter_context(_socket_filter(network))
+            filter_fd = stack.enter_context(_socket_filter(network, seccomp))
             executable_fd, _ = _mount_fd(
                 stack, Path("/usr/bin/true").resolve(strict=True)
             )
@@ -273,6 +291,7 @@ def compile_bwrap(
     drongo_home: Path,
     launch_env: Mapping[str, str],
     workspace_bound: bool,
+    ready_fd: int | None = None,
 ) -> Iterator[tuple[tuple[str, ...], tuple[int, ...]]]:
     """Hold bind source descriptors until the wrapper inherits the launch plan."""
     search_path = launch_env["PATH"]
@@ -341,6 +360,10 @@ def compile_bwrap(
                 mounts[target] = (target.resolve(strict=True), False)
         system_roots = {source for source, _ in mounts.values()}
 
+        bootstrap = Path(sys.executable).resolve(strict=True) if ready_fd is not None else None
+        if bootstrap is not None:
+            for source in runtime_paths(bootstrap, bootstrap):
+                mounts[source] = (source, False)
         for source in runtime_paths(executable, real_executable):
             mounts[source] = (source, False)
         if workspace_bound:
@@ -377,7 +400,7 @@ def compile_bwrap(
 
         with ExitStack() as stack:
             argv = list(_namespace_args(policy.network))
-            filter_fd = stack.enter_context(_socket_filter(policy.network))
+            filter_fd = stack.enter_context(_socket_filter(policy.network, policy.seccomp))
             argv.extend(("--seccomp", str(filter_fd)))
             fds = [filter_fd]
             for target in sorted(mounts, key=lambda path: (len(path.parts), path)):
@@ -444,6 +467,14 @@ def compile_bwrap(
                     )
                 ):
                     argv.extend(("--symlink", str(source), str(destination)))
+            prefix = ()
+            if bootstrap is not None:
+                if not any(bootstrap.is_relative_to(target) for target in mounts) or any(
+                    bootstrap.is_relative_to(rule) for rule in denied
+                ):
+                    raise ConfigError("Sandbox protected paths block the Seccomp readiness helper.")
+                fds.append(ready_fd)
+                prefix = (str(bootstrap), "-I", "-S", "-c", _SECCOMP_READY, str(ready_fd))
             yield (
                 (
                     backend,
@@ -451,6 +482,7 @@ def compile_bwrap(
                     "--chdir",
                     str(workspace if workspace_bound else "/tmp"),
                     "--",
+                    *prefix,
                     str(launch),
                     *args,
                 ),

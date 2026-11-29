@@ -100,6 +100,11 @@ def build_l1_launch_payload(server: ServerConfig) -> dict[str, Any]:
         }
         if sandbox.resources:
             payload["sandbox"]["resources"] = sandbox.resources
+        if sandbox.seccomp is not None:
+            payload["sandbox"]["seccomp"] = {
+                "profile": sandbox.seccomp.profile,
+                "deny_syscalls": list(sandbox.seccomp.deny_syscalls),
+            }
     return payload
 
 

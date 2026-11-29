@@ -11,6 +11,7 @@ from drongo.config.redaction import RedactionRule
 from drongo.policy import EffectivePolicy, ProfilePolicy
 from drongo.policy.parameters import ParamRule
 from drongo.policy.targets import TargetRule
+from drongo.policy.seccomp import SeccompPolicy
 
 #: Remote upstream transports (SPEC-v0.3 §2.1). stdio remains the default.
 REMOTE_TRANSPORTS: frozenset[str] = frozenset({"streamable_http", "sse"})
@@ -50,6 +51,7 @@ class SandboxConfig:
     deny_paths: tuple[str, ...] = ()
     env_passthrough: tuple[str, ...] = ()
     resources: dict[str, int] = field(default_factory=dict)
+    seccomp: SeccompPolicy | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,6 +195,7 @@ class WorkspaceConfig:
     extra_resource_rules: tuple[TargetRule, ...] = ()
     extra_prompt_rules: tuple[TargetRule, ...] = ()
     extra_sandbox_resources: dict[str, dict[str, int]] = field(default_factory=dict)
+    extra_sandbox_seccomp: dict[str, SeccompPolicy] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

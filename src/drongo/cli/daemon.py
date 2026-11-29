@@ -695,12 +695,14 @@ class DaemonServer:
             return
         try:
             if self._workspace_binding(binding[0]) == binding:
-                if not entry.identity.sandbox_resources:
-                    return
                 server = self.config.servers[entry.identity.server_name]
                 launch_server = resolve_workspace_launch(server, Path(binding[0]), self.env)
-                if launch_server.sandbox and tuple(sorted(launch_server.sandbox.resources.items())) == entry.identity.sandbox_resources:
-                    return
+                sandbox = launch_server.sandbox
+                if sandbox is not None:
+                    effective = compute_l1_launch_hash(launch_server) if sandbox.seccomp is not None else None
+                    if (effective == entry.identity.effective_launch_hash and
+                        tuple(sorted(sandbox.resources.items())) == entry.identity.sandbox_resources):
+                        return
         except (ConfigError, KeyError):
             pass
         self._fan_out_drift(entry)
@@ -758,6 +760,8 @@ class DaemonServer:
                 sandboxed=sandboxed,
                 sandbox_resources=(tuple(sorted(launch_server.sandbox.resources.items()))
                                    if sandboxed else ()),
+                effective_launch_hash=(compute_l1_launch_hash(launch_server)
+                                       if sandboxed and launch_server.sandbox.seccomp is not None else None),
             )
             cwd = self._launch_cwd(identity)
             try:

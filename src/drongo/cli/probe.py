@@ -230,7 +230,7 @@ async def probe_server(
     if server.is_remote:
         return await _probe_remote_server(server, env=env, cwd=cwd, timeout_ms=timeout_ms)
     launch_server = (resolve_workspace_launch(server, cwd, env)
-                     if server.sandbox and server.sandbox.resources else server)
+                     if server.sandbox and (server.sandbox.resources or server.sandbox.seccomp) else server)
     return await _probe_stdio_server(launch_server, env=env, cwd=cwd, timeout_ms=timeout_ms)
 
 

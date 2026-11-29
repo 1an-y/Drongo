@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from sys import platform
 
-from drongo.config import ConfigError, SandboxConfig
+from drongo.config import ConfigError, SandboxConfig, SeccompPolicy
 from drongo.sandbox.linux import compile_bwrap, probe_bwrap
 from drongo.sandbox.macos import SEATBELT_READY, probe_seatbelt, seatbelt_launch
 
@@ -32,9 +32,10 @@ async def prepare_sandbox(
     launch_env: Mapping[str, str],
     workspace_bound: bool,
     cwd: Path | None,
+    ready_fd: int | None = None,
 ) -> AsyncIterator[SandboxLaunch]:
     if platform == "linux":
-        backend = await probe_bwrap(policy.network)
+        backend = await probe_bwrap(policy.network, policy.seccomp)
         with compile_bwrap(
             backend,
             policy,
@@ -44,6 +45,7 @@ async def prepare_sandbox(
             drongo_home=drongo_home,
             launch_env=launch_env,
             workspace_bound=workspace_bound,
+            ready_fd=ready_fd,
         ) as (argv, descriptors):
             yield SandboxLaunch(argv, cwd, descriptors)
     elif platform == "darwin":
@@ -64,11 +66,11 @@ async def prepare_sandbox(
         )
 
 
-async def probe_sandbox(network: str) -> str:
+async def probe_sandbox(network: str, *, seccomp: SeccompPolicy | None = None) -> str:
     if platform == "linux":
-        await probe_bwrap(network)
+        await probe_bwrap(network, seccomp)
         return "bubblewrap"
-    if platform == "darwin":
+    if platform == "darwin" and seccomp is None:
         await probe_seatbelt()
         return "Seatbelt"
     raise ConfigError("OS sandbox requested but no backend is available on this platform.")

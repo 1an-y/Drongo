@@ -20,15 +20,27 @@ from drongo.policy import EffectivePolicy
 
 
 def workspace_launch_server(server: ServerConfig, workspace: WorkspaceConfig | None) -> ServerConfig:
-    limits = workspace.extra_sandbox_resources.get(server.name) if workspace else None
-    if limits is None:
+    if workspace is None:
         return server
-    if server.sandbox is None or server.isolation not in {"per-session", "per-workspace"}:
-        raise ConfigError("Workspace resource limits require a workspace-bound sandbox.")
-    base = server.sandbox.resources
-    if any(key not in base or value > base[key] for key, value in limits.items()):
+    limits = workspace.extra_sandbox_resources.get(server.name)
+    seccomp = workspace.extra_sandbox_seccomp.get(server.name)
+    if limits is None and seccomp is None:
+        return server
+    sandbox = server.sandbox
+    if sandbox is None or not sandbox.enabled or server.isolation not in {"per-session", "per-workspace"}:
+        raise ConfigError("Workspace sandbox overrides require a workspace-bound sandbox.")
+    base = sandbox.resources
+    if limits is not None and any(key not in base or value > base[key] for key, value in limits.items()):
         raise ConfigError("Workspace resource limits may only tighten service limits.")
-    return replace(server, sandbox=replace(server.sandbox, resources={**base, **limits}))
+    effective = sandbox.seccomp
+    if seccomp is not None:
+        if effective is None:
+            raise ConfigError("Workspace seccomp requires a service-level seccomp policy.")
+        try:
+            effective = effective.tighten(seccomp)
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+    return replace(server, sandbox=replace(sandbox, resources={**base, **(limits or {})}, seccomp=effective))
 
 
 def resolve_workspace_launch(server: ServerConfig, cwd: Path | None,
@@ -94,9 +106,9 @@ def resolve_effective_policy(
 
     if ws_path is not None:
         ws_config = load_workspace_config(ws_path)
-        for name in ws_config.extra_sandbox_resources:
+        for name in ws_config.extra_sandbox_resources.keys() | ws_config.extra_sandbox_seccomp.keys():
             if name not in config.servers:
-                raise ConfigError("Unknown server in workspace resource limits.")
+                raise ConfigError("Unknown server in workspace sandbox overrides.")
             workspace_launch_server(config.servers[name], ws_config)
         if ws_config.profile is not None:
             _require_defined_profile(

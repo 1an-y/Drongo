@@ -38,17 +38,27 @@ async def check_sandboxes(config: DrongoConfig, *, optional: bool = False) -> bo
         else:
             checks[network] = True
             print(f"  {network}: READY - {backend}")
-    resources_ok = True
+    services_ok = True
     for name, isolation, policy in enabled:
         result = "READY" if checks[policy.network] else "UNAVAILABLE"
-        if result == "READY" and policy.resources:
+        if result == "UNAVAILABLE" and policy.seccomp is not None:
+            result = "UNAVAILABLE - Seccomp requires a working bubblewrap backend"
+        if result == "READY" and policy.seccomp is not None:
+            try:
+                await probe_sandbox(policy.network, seccomp=policy.seccomp)
+            except ConfigError as exc:
+                services_ok = False
+                result = f"UNAVAILABLE - Seccomp: {exc}"
+            else:
+                result = f"READY - Seccomp {policy.seccomp.profile}"
+        if result.startswith("READY") and policy.resources:
             try:
                 probe_resource_limits(policy.resources)
             except ConfigError as exc:
-                resources_ok = False
+                services_ok = False
                 result = f"UNAVAILABLE - {exc}"
         print(f"  [{name}] {result} (network={policy.network}, isolation={isolation})")
-    return resources_ok and (all(checks.values()) or not (enabled or required))
+    return services_ok and (all(checks.values()) or not (enabled or required))
 
 
 async def run_doctor(*, drongo_home: Path, env: Mapping[str, str] | None) -> int:

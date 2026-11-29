@@ -40,12 +40,15 @@ class PoolIdentity:
     sandbox_workspace: tuple[str, int, int] | None = None
     sandboxed: bool = False
     sandbox_resources: tuple[tuple[str, int], ...] = ()
+    effective_launch_hash: str | None = None
 
     def pool_key(self) -> str:
         if self.isolation not in SUPPORTED_ISOLATION_MODES:
             raise PoolKeyError(f"Unknown isolation mode {self.isolation!r}")
         launch_hash = self.l1_launch_hash
-        if self.sandbox_resources:
+        if self.effective_launch_hash is not None:
+            launch_hash = self.effective_launch_hash
+        elif self.sandbox_resources:
             digest = hashlib.sha256(repr((launch_hash, self.sandbox_resources)).encode()).hexdigest()
             launch_hash = f"sha256:{digest}"
         return derive_pool_key(

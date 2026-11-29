@@ -16,6 +16,8 @@
 
 `sandbox.seccomp` 可选，包含 `profile: default|strict` 及可选 `deny_syscalls`。仅支持已启用的 Linux bubblewrap 沙箱。系统调用名称按支持的原生 ABI 检查，使用经典 BPF 与 `bwrap --seccomp FD` 加载。未知名称、未知 ABI 或加载失败返回 `3`。工作区 `extra_sandbox_seccomp.<server>` 只能提高档位并追加拒绝，配置仅允许用于工作区绑定服务。有效策略参与池键，服务配置参与 L1。`doctor` 实际探测配置后的 filter 能否加载。
 
+支持 64 位小端 x86-64 与 AArch64。`default` 拒绝进程跟踪、跨进程内存访问、命名空间切换、BPF、userfaultfd、性能监控、kexec、内核模块及按文件句柄打开；`strict` 再拒绝挂载、跨进程文件描述符复制及内核密钥环相关调用。扩展只接受 `policy/seccomp.py` 中该架构列出的名称。命中返回 `EPERM`。现有基础 socket 过滤始终启用，新档位是追加的拒绝规则。工作区已声明的附加拒绝与服务取并集。上游启动前要求沙箱内受过滤的引导程序确认就绪。
+
 ## M44 · 网络出口白名单
 
 本地 Linux 沙箱使用 `sandbox.egress_allowlist`，远程服务使用 `servers.<name>.egress_allowlist`。规则为精确 ASCII 域名、`*.example.com` 形式的子域或 IPv4/IPv6 CIDR。工作区 `extra_egress_allowlist.<server>` 以交集收紧。配置无效返回 `3`。服务配置参与 L1，有效策略参与池键。

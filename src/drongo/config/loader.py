@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import platform
 import re
 import sys
 import urllib.parse
@@ -42,6 +43,7 @@ from drongo.config.redaction import RedactionRule, compile_mask_pattern
 from drongo.policy import validate_pattern
 from drongo.policy.parameters import ParamRule, normalize_host
 from drongo.policy.targets import TargetRule
+from drongo.policy.seccomp import SeccompPolicy
 
 SUPPORTED_SCHEMA_VERSION = "0.1"
 SUPPORTED_LIST_CHANGED_MODES = frozenset({"strict", "reverify"})
@@ -483,11 +485,26 @@ def _parse_sandbox_resources(raw: Any, *, field: str) -> dict[str, int]:
     return resources
 
 
+def _parse_seccomp(raw: Any, *, field: str) -> SeccompPolicy:
+    section = _require_mapping(raw, field_name=field)
+    _reject_unknown_keys(section, frozenset({"profile", "deny_syscalls"}), field_name=field)
+    if sys.platform != "linux" or sys.byteorder != "little" or sys.maxsize != 2**63 - 1:
+        raise ConfigError(f"Field '{field}' requires a supported Linux native ABI.")
+    profile = _require_str(section.get("profile", "default"), field_name=f"{field}.profile")
+    names = _require_str_list(section.get("deny_syscalls", []), field_name=f"{field}.deny_syscalls")
+    policy = SeccompPolicy(profile, tuple(sorted(set(names))))
+    try:
+        policy.numbers(platform.machine())
+    except ValueError as exc:
+        raise ConfigError(f"Field '{field}': {exc}") from exc
+    return policy
+
+
 def _parse_sandbox(raw: Any, *, field: str, isolation: str) -> SandboxConfig:
     path_fields = ("ro_paths", "rw_paths", "deny_paths")
     sandbox = _require_mapping(raw, field_name=field)
     _reject_unknown_keys(
-        sandbox, frozenset((*path_fields, "enabled", "network", "env_passthrough", "resources")),
+        sandbox, frozenset((*path_fields, "enabled", "network", "env_passthrough", "resources", "seccomp")),
         field_name=field,
     )
     enabled = _require_bool(sandbox.get("enabled", False), field_name=f"{field}.enabled")
@@ -499,6 +516,12 @@ def _parse_sandbox(raw: Any, *, field: str, isolation: str) -> SandboxConfig:
         if not enabled:
             raise ConfigError(f"Field '{field}.resources' requires an enabled sandbox.")
         resources = _parse_sandbox_resources(sandbox["resources"], field=f"{field}.resources")
+
+    seccomp = None
+    if "seccomp" in sandbox:
+        if not enabled:
+            raise ConfigError(f"Field '{field}.seccomp' requires an enabled sandbox.")
+        seccomp = _parse_seccomp(sandbox["seccomp"], field=f"{field}.seccomp")
 
     paths: dict[str, tuple[str, ...]] = {}
     for key in path_fields:
@@ -537,6 +560,7 @@ def _parse_sandbox(raw: Any, *, field: str, isolation: str) -> SandboxConfig:
         deny_paths=paths["deny_paths"],
         env_passthrough=env_passthrough,
         resources=resources,
+        seccomp=seccomp,
     )
 
 
@@ -1160,7 +1184,7 @@ def load_workspace_config(path: Path) -> WorkspaceConfig:
         )
 
     allowed = frozenset({
-        "schema_version", "profile", "extra_deny", "extra_require_approval", "extra_param_rules", "extra_resource_rules", "extra_prompt_rules", "extra_sandbox_resources",
+        "schema_version", "profile", "extra_deny", "extra_require_approval", "extra_param_rules", "extra_resource_rules", "extra_prompt_rules", "extra_sandbox_resources", "extra_sandbox_seccomp",
     })
     _reject_unknown_keys(root, allowed, field_name=str(path))
     _require_keys(root, frozenset({"schema_version"}), field_name=str(path))
@@ -1188,6 +1212,12 @@ def load_workspace_config(path: Path) -> WorkspaceConfig:
         ),
         extra_resource_rules=_parse_target_rules(root.get("extra_resource_rules", []), field="extra_resource_rules", resource=True, tightening=True),
         extra_prompt_rules=_parse_target_rules(root.get("extra_prompt_rules", []), field="extra_prompt_rules", resource=False, tightening=True),
+        extra_sandbox_seccomp={
+            name: _parse_seccomp(policy, field=f"extra_sandbox_seccomp.{name}")
+            for name, policy in _require_mapping(
+                root.get("extra_sandbox_seccomp", {}), field_name="extra_sandbox_seccomp"
+            ).items()
+        },
         extra_sandbox_resources={
             name: _parse_sandbox_resources(limits, field=f"extra_sandbox_resources.{name}")
             for name, limits in _require_mapping(
