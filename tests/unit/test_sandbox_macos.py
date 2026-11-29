@@ -79,7 +79,7 @@ def test_seatbelt_compiles_precise_grants_and_protection(tmp_path):
     )
     assert profile.startswith("(version 1)\n(deny default)\n")
     quoted = json.dumps(str(readonly))
-    assert f"(allow file-read* (literal {quoted}) (subpath {quoted}))" in profile
+    assert f"(allow file-read* file-test-existence (literal {quoted}) (subpath {quoted}))" in profile
     assert f"(allow file-write* (literal {quoted})" not in profile
     assert f"(deny file-write* (literal {quoted}) (subpath {quoted}))" in profile
     assert f"(allow file-write* (literal {json.dumps(str(writable))})" in profile
@@ -92,12 +92,15 @@ def test_seatbelt_compiles_precise_grants_and_protection(tmp_path):
         writable / "blocked",
     ):
         assert (
-            f"(deny file-read* file-write* file-map-executable (literal {json.dumps(str(path))})" in profile
+            f"(deny file-read* file-write* file-test-existence file-map-executable (literal {json.dumps(str(path))})" in profile
         )
     control = json.dumps(str(writable / "control"))
     assert f"(deny file-write-unlink (literal {control}))" in profile
     assert f'(allow file-map-executable (literal {json.dumps(str(Path(sys.executable).resolve()))}))' in profile
     assert f"(allow file-map-executable (literal {quoted})" not in profile
+    for path in macos._DYLD_ROOTS:
+        assert f'(allow file-read* file-test-existence file-map-executable (literal "{path}")' in profile
+    assert '(allow file-read-metadata file-test-existence (literal "/System/Volumes/Preboot"))' in profile
     assert "network-outbound" not in profile
     assert "M24_SECRET_NAME" not in profile
     assert '(allow process-exec (literal "/"))' not in profile

@@ -61,6 +61,33 @@ jobs:
         run: |
           test_tmp="$(mktemp -d /tmp/drongo-ci.XXXXXX)"
           uv run --locked pytest -v --basetemp "$test_tmp"
+      - name: Report macOS sandbox startup crashes
+        if: failure() && runner.os == 'macOS'
+        run: |
+          uv run --locked python - <<'PY'
+          import json
+          import time
+          from pathlib import Path
+
+          folder = Path.home() / 'Library/Logs/DiagnosticReports'
+          for report in sorted(folder.glob('*.ips')):
+              if time.time() - report.stat().st_mtime > 300:
+                  continue
+              if not report.name.startswith(('bash-', 'sandbox-exec-')):
+                  continue
+              try:
+                  _, payload = report.read_text().split('\n', 1)
+                  crash = json.loads(payload)
+                  reason = crash['termination']
+                  thread = crash['threads'][crash['faultingThread']]
+                  loader = any(str(frame.get('symbol', '')).startswith(('dyld', 'ignite', 'boot_boot'))
+                               for frame in thread['frames'])
+                  print(json.dumps({'process': crash['procName'], 'signal': crash['exception']['signal'],
+                                    'namespace': reason['namespace'], 'code': reason['code'],
+                                    'dyld_frames': loader}))
+              except (OSError, ValueError, KeyError, IndexError):
+                  continue
+          PY
       - run: uv build --no-sources
       - run: bash scripts/smoke_wheel.sh dist/*.whl
       - name: Upload verified distributions

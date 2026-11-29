@@ -25,8 +25,6 @@ _BOOTSTRAP_COMMAND = r"""if ! [[ -x "$1" ]]; then printf 'Seatbelt bootstrap: up
 printf '\000' || exit 125; exec "$@" """
 _SYSTEM_READ = (
     "/System/Library",
-    "/System/Volumes/Preboot/Cryptexes/OS/System/Library",
-    "/System/Volumes/Preboot/Cryptexes/OS/usr/lib",
     "/Library/Apple/System/Library",
     "/usr/lib",
     "/usr/share",
@@ -34,6 +32,14 @@ _SYSTEM_READ = (
     "/dev/random",
     "/dev/urandom",
     "/private/etc/localtime",
+)
+# dyld can probe both the public alias and the cache's Preboot path.
+_DYLD_ROOTS = (
+    "/System/Cryptexes/App",
+    "/System/Cryptexes/OS",
+    "/System/Volumes/Preboot/Cryptexes/App/System",
+    "/System/Volumes/Preboot/Cryptexes/OS",
+    "/private/var/db/dyld",
 )
 _NETWORK_READ = (
     "/private/etc/hosts",
@@ -165,6 +171,8 @@ def compile_seatbelt(
             _canonical(Path(path)) for path in _SYSTEM_READ if Path(path).exists()
         )
         executable_mappings = readonly.copy()
+        dyld_roots = {Path(path) for path in _DYLD_ROOTS}
+        dyld_roots |= {_canonical(path) for path in dyld_roots}
         if workspace_bound:
             workspace = _canonical(_path("${WORKSPACE}", context), strict=True)
             if workspace == Path("/") or any(
@@ -188,6 +196,17 @@ def compile_seatbelt(
             rules.append(_path_rule("allow", "process-exec", path, recursive=False))
         for path in sorted(executable_mappings):
             rules.append(_path_rule("allow", "file-map-executable", path, recursive=path.is_dir()))
+        for path in sorted(dyld_roots):
+            rules.append(_path_rule(
+                "allow", "file-read* file-test-existence file-map-executable", path, recursive=True,
+            ))
+        ancestors = {
+            parent
+            for path in dyld_roots | readonly | writable
+            for parent in path.parents
+        }
+        for path in sorted(ancestors):
+            rules.append(_path_rule("allow", "file-read-metadata file-test-existence", path, recursive=False))
         if policy.network == "outbound":
             readonly.update(
                 _canonical(Path(path)) for path in _NETWORK_READ if Path(path).exists()
@@ -202,7 +221,7 @@ def compile_seatbelt(
         writable.add(_canonical(Path("/dev/null")))
         for path in sorted(readonly | writable):
             rules.append(
-                _path_rule("allow", "file-read*", path, recursive=path.is_dir())
+                _path_rule("allow", "file-read* file-test-existence", path, recursive=path.is_dir())
             )
         for path in sorted(
             readonly | writable, key=lambda value: (len(value.parts), value)
@@ -227,7 +246,7 @@ def compile_seatbelt(
         # Denials follow all allowances, including runtime and read/write ancestors.
         for path in sorted(protected):
             rules.append(
-                _path_rule("deny", "file-read* file-write* file-map-executable", path, recursive=True)
+                _path_rule("deny", "file-read* file-write* file-test-existence file-map-executable", path, recursive=True)
             )
             rules.append(_path_rule("deny", "process-exec", path, recursive=True))
         return "\n".join(rules) + "\n"
