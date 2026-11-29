@@ -554,10 +554,10 @@ def test_stub_respond_handles_initialize_ping_and_the_method_matrix() -> None:
     assert respond(parse_jsonrpc_dict({"jsonrpc": "2.0", "id": 3, "method": "ping"}))["result"] == {}
 
     blocked = respond(parse_jsonrpc_dict({"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": "x"}}))
-    assert _error_code(blocked) == -32008
+    assert _error_code(blocked) == -32003
     dropped = respond(parse_jsonrpc_dict({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}))
     assert dropped is None
-    assert [record["method"] for record in harness.audit.of("METHOD_BLOCKED")] == ["resources/read"]
+    assert [record["method"] for record in harness.audit.of("POLICY_DENIED")] == ["resources/read"]
 
 
 # -- lifecycle -----------------------------------------------------------------

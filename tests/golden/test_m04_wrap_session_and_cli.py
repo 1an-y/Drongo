@@ -133,9 +133,9 @@ async def test_method_matrix_is_enforced_and_audited_by_the_proxy(sandbox, spawn
     async with wrapped(sandbox) as proxy:
         await proxy.initialize()
         await proxy.initialized()
-        assert error_code(await proxy.request("resources/read", {"uri": "x"})) == -32008
-        assert error_code(await proxy.request("prompts/get", {"name": "p"})) == -32008
-        assert (await proxy.list_tools()).error is None  # allowed methods still work
+        assert (await proxy.list_tools()).error is None
+        assert error_code(await proxy.request("resources/read", {"uri": "x"})) == -32003
+        assert error_code(await proxy.request("prompts/get", {"name": "p"})) == -32003
         # The mock's reverse requests were refused upstream and never forwarded to the client.
         assert sorted(entry["error"]["code"] for entry in sandbox.recorded("response")) == [-32008, -32008]
         assert not any(message.method in REVERSE_METHODS for message in proxy.notifications)
@@ -143,10 +143,9 @@ async def test_method_matrix_is_enforced_and_audited_by_the_proxy(sandbox, spawn
 
     assert proxy.exit_code == 0
     blocked = sandbox.audit_records("METHOD_BLOCKED")
-    assert sorted(record["method"] for record in blocked) == sorted(
-        ["resources/read", "prompts/get", *REVERSE_METHODS]
-    )
-    assert {record["direction"] for record in blocked} == {"client_to_server", "server_to_client"}
+    assert sorted(record["method"] for record in blocked) == sorted(REVERSE_METHODS)
+    assert {record["direction"] for record in blocked} == {"server_to_client"}
+    assert {record["method"] for record in sandbox.audit_records("POLICY_DENIED")} == {"resources/read", "prompts/get"}
     assert all(record["outcome"] == "DENIED" and record["code"] == -32008 for record in blocked)
 
 

@@ -32,6 +32,7 @@ import socket
 import stat
 import sys
 from collections.abc import Mapping
+from contextlib import closing
 from functools import partial
 from pathlib import Path
 from typing import Any, TextIO
@@ -68,6 +69,7 @@ from drongo.protocol import (
     method_not_allowed_error,
     serialize_jsonrpc,
 )
+from drongo.protocol.policy_matrix import GOVERNED_METHODS, TARGET_CHANGED, TARGET_METHODS
 from drongo.runtime import RuntimeSession
 from drongo.runtime.pool import (
     InstancePool,
@@ -147,6 +149,7 @@ class _Attachment:
         self.session_id = session_id
         self.registry = RequestRegistry(allocate_upstream_id=partial(next, pump.ids))
         self.epoch = 0
+        self.target_epochs = {"resource": 0, "prompt": 0}
 
     def write(self, data: bytes) -> None:
         if self.writer.transport.get_write_buffer_size() > MAX_FRAME_BYTES:
@@ -161,7 +164,7 @@ class _Attachment:
         pump = self.pump
         pump.daemon._check_pool_workspace(pump.entry)
         if message.kind is MessageKind.REQUEST:
-            if message.method == "tools/call" and pump.daemon._frozen:
+            if message.method in GOVERNED_METHODS and pump.daemon._frozen:
                 self.response(make_error_response(message.id, DrongoErrorCode.POLICY_DENIED, "Drongo is frozen"))
                 return
             cached_initialize = (
@@ -177,6 +180,11 @@ class _Attachment:
                         "Pooled upstream is being verified or drift-locked",
                     )
                 )
+                return
+            kind = TARGET_METHODS.get(message.method)
+            if kind is not None and self.target_epochs[kind] != pump.target_epochs[kind]:
+                self.response(make_error_response(message.id, DrongoErrorCode.SERVER_NOT_READY,
+                                                  "Target catalogue changed"))
                 return
             if message.method == "initialize":
                 await pump.initialize(self, message)
@@ -217,6 +225,7 @@ class _InstancePump:
         self.init_id: int | None = None
         self.initialized = False
         self.epoch = 0
+        self.target_epochs = {"resource": 0, "prompt": 0}
         self.task = daemon._schedule(self.run())
 
     async def initialize(self, attachment: _Attachment, message) -> None:
@@ -285,6 +294,12 @@ class _InstancePump:
                 elif message.method == "notifications/tools/list_changed":
                     self.epoch += 1
                     self.broadcast_control({"op": "list_changed", "epoch": self.epoch})
+                elif message.method in TARGET_CHANGED:
+                    kind = TARGET_CHANGED[message.method]
+                    self.target_epochs[kind] += 1
+                    with closing(SQLiteWALStateStore(self.daemon.state_dir)) as store:
+                        store.invalidate_target_leases(self.entry.identity.server_name, kind)
+                    self.broadcast_control({"op": "target_changed", "kind": kind, "epoch": self.target_epochs[kind]})
                 # Other notifications have no reliably isolated recipient in a shared session.
                 elif self.entry.identity.isolation == "per-session":
                     for attachment in self.attachments:
@@ -792,9 +807,14 @@ class DaemonServer:
             self.pumps[entry.pool_key] = pump
         attachment = _Attachment(pump, lease, writer, session_id)
         attachment.epoch = pump.epoch
+        attachment.target_epochs.update(pump.target_epochs)
         pump.attachments.add(attachment)
 
         def on_control(payload):
+            if payload.get("op") == "target_changed_ack":
+                kind = payload.get("kind")
+                if isinstance(kind, str) and kind in pump.target_epochs and payload.get("epoch") == pump.target_epochs[kind]:
+                    attachment.target_epochs[kind] = pump.target_epochs[kind]
             if payload.get("op") == "sandbox_timeout" and entry.identity.sandboxed:
                 self.pool.discard(entry)
             if payload.get("op") == "session_drift":

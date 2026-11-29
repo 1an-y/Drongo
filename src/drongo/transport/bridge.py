@@ -31,6 +31,7 @@ from drongo.protocol import (
     prune_initialize_result,
     unsupported_protocol_version_error,
 )
+from drongo.protocol.policy_matrix import GOVERNED_METHODS, TARGET_CHANGED, TARGET_METHODS
 from drongo.transport.stdio import StdioFrameReader, StdioFrameWriter, write_diagnostic
 
 
@@ -59,6 +60,8 @@ class BridgeInterceptor(Protocol):
     def on_handshake_rejected(self, version: Any) -> None: ...
 
     def on_list_changed(self) -> None: ...
+
+    def on_target_changed(self, kind: str) -> None: ...
 
     def on_upstream_closed(self) -> None: ...
 
@@ -155,13 +158,17 @@ class StdioProtocolBridge:
             await self.upstream_writer.write_message(outbound)
         except Exception as exc:
             self.registry.drop_client_request(entry.upstream_id)
-            await self.client_writer.write_message(
-                make_error_response(
-                    entry.client_id,
-                    JSONRPC_INTERNAL_ERROR,
-                    f"Failed writing to upstream: {exc}",
-                )
+            await self._write_failed(msg, entry.client_id, exc)
+
+    async def _write_failed(self, message, client_id, error):
+        if message.method in TARGET_METHODS and self._interceptor is not None:
+            self._notify_upstream_closed()
+            payload = self._interceptor.on_client_response(
+                client_id, make_error_response(client_id, JSONRPC_INTERNAL_ERROR, "Upstream write failed"),
             )
+        else:
+            payload = make_error_response(client_id, JSONRPC_INTERNAL_ERROR, f"Failed writing to upstream: {error}")
+        await self.client_writer.write_message(payload)
 
     def _notify_blocked(self, msg: JsonRpcMessage, decision: MethodPolicyDecision) -> None:
         if self._interceptor is not None:
@@ -180,8 +187,8 @@ class StdioProtocolBridge:
             return False
         try:
             outcome = self._interceptor.intercept_client_message(msg)
-        except Exception as exc:
-            write_diagnostic(f"Interceptor failed for '{msg.method}': {exc!r}", stderr=self._stderr)
+        except Exception:
+            write_diagnostic(f"Interceptor failed for {msg.method!r}", stderr=self._stderr)
             if msg.kind is MessageKind.REQUEST:
                 await self.client_writer.write_message(
                     make_error_response(
@@ -224,7 +231,7 @@ class StdioProtocolBridge:
                 continue
 
             if self.handshake_rejected and msg.kind is MessageKind.REQUEST:
-                if msg.method in {"tools/call", "tools/list"}:
+                if msg.method in GOVERNED_METHODS or msg.method == "tools/list":
                     await self.client_writer.write_message(
                         unsupported_protocol_version_error(
                             msg.id,
@@ -235,7 +242,7 @@ class StdioProtocolBridge:
 
             decision = evaluate_method_policy(Direction.CLIENT_TO_SERVER, msg)
 
-            if decision.action is MethodAction.DENY:
+            if decision.action is MethodAction.DENY or (msg.method in TARGET_METHODS and self._interceptor is None):
                 self._notify_blocked(msg, decision)
                 write_diagnostic(
                     f"Blocked unauthorized client method '{msg.method}' ({DrongoErrorCode.METHOD_NOT_ALLOWED.value})",
@@ -282,13 +289,7 @@ class StdioProtocolBridge:
                     await self.upstream_writer.write_message(outbound)
                 except Exception as exc:
                     self.registry.drop_client_request(entry.upstream_id)
-                    await self.client_writer.write_message(
-                        make_error_response(
-                            entry.client_id,
-                            JSONRPC_INTERNAL_ERROR,
-                            f"Failed writing to upstream: {exc}",
-                        )
-                    )
+                    await self._write_failed(msg, entry.client_id, exc)
                 continue
 
             # Allowed client notification
@@ -356,15 +357,15 @@ class StdioProtocolBridge:
                         continue
 
                     payload = self.registry.restore_client_response(msg, entry)
-                    if entry.method == "tools/call" and self._interceptor is not None:
+                    if entry.method in GOVERNED_METHODS and self._interceptor is not None:
                         # Ledger close-out and egress redaction; a hook failure is
                         # fail-closed -- the client gets an internal error instead of a
                         # response that might carry unmasked secrets (SPEC-v0.2 §7).
                         try:
                             payload = self._interceptor.on_client_response(entry.client_id, payload)
-                        except Exception as exc:
+                        except Exception:
                             write_diagnostic(
-                                f"tools/call response hook failed: {exc!r}", stderr=self._stderr
+                                "Governed response hook failed", stderr=self._stderr
                             )
                             payload = make_error_response(
                                 entry.client_id, JSONRPC_INTERNAL_ERROR, "Response post-processing failed"
@@ -406,7 +407,11 @@ class StdioProtocolBridge:
                     and self._interceptor is not None
                 ):
                     # Synchronous: the runtime flips its state before anything else runs.
-                    self._interceptor.on_list_changed()
+                    kind = TARGET_CHANGED.get(msg.method)
+                    if kind is None:
+                        self._interceptor.on_list_changed()
+                    else:
+                        self._interceptor.on_target_changed(kind)
                 continue
 
     def start(self) -> None:

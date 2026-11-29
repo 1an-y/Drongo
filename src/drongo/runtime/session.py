@@ -16,7 +16,7 @@ import time
 from hashlib import sha256
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -37,6 +37,7 @@ from drongo.policy import (
     evaluate_call,
     evaluate_effective,
 )
+from drongo.policy.engine import evaluate_target
 from drongo.policy.discovery import DEFINITIONS, DESCRIBE, visible_discovery_tools
 from drongo.policy.parameters import lexical_path
 from drongo.protocol import (
@@ -56,9 +57,11 @@ from drongo.protocol import (
     make_error_response,
     method_not_allowed_error,
 )
+from drongo.protocol.policy_matrix import GOVERNED_METHODS, TARGET_METHODS
 from drongo.runtime.egress import redact_secret_values
 from drongo.runtime.launch import LaunchMode
 from drongo.runtime.state import NOT_READY_STATES, RuntimeState, ServerRuntimeState
+from drongo.storage.sqlite_state import target_ledger_kind
 from drongo.storage import (
     OUTCOME_ALLOWED,
     OUTCOME_DENIED,
@@ -342,7 +345,7 @@ class RuntimeSession:
         tools/list waiting for verification), or None to let the bridge forward it.
         """
         if message.kind is MessageKind.REQUEST:
-            if message.method == "tools/call":
+            if message.method in GOVERNED_METHODS:
                 return self._classify_tools_call(message)
             if message.method == "tools/list":
                 return self._classify_tools_list(message)
@@ -394,8 +397,24 @@ class RuntimeSession:
         else:
             self._audit("LIST_CHANGED", action="ignored", mode=self._list_changed_mode)
 
+    def on_target_changed(self, kind: str, *, invalidate: bool = True) -> None:
+        if invalidate and isinstance(self._store, SQLiteWALStateStore):
+            self._store.invalidate_target_leases(self.server_name, kind)
+        self._audit("TARGET_LIST_CHANGED", kind=kind)
+
+    def configure_target_safety(self, *, sensitive_paths: tuple[str, ...], workspace_valid) -> None:
+        self._target_paths = sensitive_paths
+        self._target_workspace_valid = workspace_valid
+
+    def _target_scrub(self, value: Any) -> Any:
+        paths = {f"PATH_{i}": path for i, path in enumerate(getattr(self, "_target_paths", ()))}
+        cleaned, _ = redact_secret_values(value, {**self._secrets, **paths}, redact_keys=True)
+        return redact(cleaned, scrub_keys=True)
+
     def on_upstream_closed(self) -> None:
         """The upstream stream ended (exit, EOF, or reclamation)."""
+        if isinstance(self._store, SQLiteWALStateStore):
+            self._store.mark_session_targets_unknown(self._session_id)
         self._audit("UPSTREAM_CLOSED")
 
     def keep_serving_without_upstream(self) -> bool:
@@ -485,7 +504,11 @@ class RuntimeSession:
     def _classify_tools_call(
         self, message: JsonRpcMessage
     ) -> dict[str, Any] | Awaitable[None] | None:
-        tool_name = self._tool_name(message)
+        kind = TARGET_METHODS.get(message.method)
+        tool_name = f"{kind}:unclassified" if kind else self._tool_name(message)
+        if kind is None and target_ledger_kind(tool_name) is not None:
+            return self._denied(message.id, message.method, "POLICY_DENIED", DrongoErrorCode.POLICY_DENIED,
+                                "reserved target namespace")
 
         if self.launch_mode is LaunchMode.LOCK_MISSING_STUB:
             return self._denied(
@@ -515,6 +538,29 @@ class RuntimeSession:
             return make_error_response(
                 message.id, JSONRPC_INTERNAL_ERROR, "runtime session is closed"
             )
+
+        if kind:
+            if message.id in self._inflight:
+                return make_error_response(message.id, JSONRPC_INVALID_PARAMS, "Duplicate in-flight request ID")
+            if not self._target_workspace_is_current():
+                return self._denied(message.id, message.method, "LOCK_DRIFT", DrongoErrorCode.LOCK_DRIFT,
+                                    "workspace binding changed", tool=tool_name)
+            action, target, rules = evaluate_target(
+                self._effective_policy, message.method, self.server_name, message.params, self._workspace,
+            )
+            if target is not None:
+                tool_name = f"{kind}:{jcs_sha256(target).removeprefix('sha256:')}"
+            params = message.params
+            allowed = {"uri", "_meta"} if kind == "resource" else {"name", "arguments", "_meta"}
+            if (action is DecisionAction.DENY or not isinstance(params, dict)
+                or params.keys() - allowed or self._target_scrub(params) != params
+                or not isinstance(self._store, SQLiteWALStateStore) or self._lock_entry is None):
+                return self._denied(message.id, message.method, "POLICY_DENIED", DrongoErrorCode.POLICY_DENIED,
+                                    "target denied", tool=tool_name)
+            arguments = {"uri": target} if kind == "resource" else {"arguments": params.get("arguments", {})}
+            contract = jcs_sha256([self._lock_entry.l1_launch_hash, [asdict(rule) for rule in rules]])
+            return self._dispatch_call(message, tool_name, action, governed=True,
+                                       target_contract=contract, target_arguments=arguments)
 
         local = self._progressive and tool_name in DEFINITIONS
         decision, governed, failures = evaluate_call(
@@ -557,16 +603,27 @@ class RuntimeSession:
             )
             return self.redact_outbound(self._discovery_response(message, tool_name))
 
+        return self._dispatch_call(message, tool_name, decision.action, governed=governed)
+
+    def _target_workspace_is_current(self) -> bool:
+        check = getattr(self, "_target_workspace_valid", None)
+        if check is None or check():
+            return True
+        self._enter_drift_locked("target workspace binding changed")
+        return False
+
+    def _dispatch_call(self, message, tool_name, action, *, governed,
+                       target_contract=None, target_arguments=None):
         ledger = self._store if isinstance(self._store, ApprovalLedger) else None
-        needs_approval = decision.action is DecisionAction.REQUIRE_APPROVAL
+        needs_approval = action is DecisionAction.REQUIRE_APPROVAL
         if needs_approval and ledger is None:
-            return self._approval_flow(message, tool_name, ledger, governed=governed)
+            return self._approval_flow(message, tool_name, ledger, governed=governed, target_contract=target_contract, target_arguments=target_arguments)
 
         lease_id = None
         if ledger is not None:
             # ALLOW flow: the pre-dispatch transaction goes first -- only a committed
             # DISPATCHED record lets the frame reach the upstream (SPEC-v0.2 §6.1).
-            arguments = self._tool_arguments(message)
+            arguments = target_arguments if target_contract is not None else self._tool_arguments(message)
             if arguments is None:
                 return self._invalid_arguments(message)
             try:
@@ -576,7 +633,7 @@ class RuntimeSession:
             lease_binding = {}
             if needs_approval:
                 lease_binding = {
-                    "l3_tool_hash": self._lock_entry.l3_tools[tool_name],
+                    "l3_tool_hash": target_contract or self._lock_entry.l3_tools[tool_name],
                     "path_hashes": self._lease_path_hashes(arguments),
                 }
                 lease_id = ledger.find_lease(
@@ -584,7 +641,7 @@ class RuntimeSession:
                     tool_name=tool_name, **lease_binding,
                 )
                 if lease_id is None:
-                    return self._approval_flow(message, tool_name, ledger, governed=governed)
+                    return self._approval_flow(message, tool_name, ledger, governed=governed, target_contract=target_contract, target_arguments=target_arguments)
             try:
                 exec_id, blocked_by = ledger.dispatch_execution(
                     session_id=self._session_id,
@@ -599,13 +656,13 @@ class RuntimeSession:
             except ApprovalRaceLostError:
                 if lease_id is None:
                     raise
-                return self._approval_flow(message, tool_name, ledger, governed=governed)
+                return self._approval_flow(message, tool_name, ledger, governed=governed, target_contract=target_contract, target_arguments=target_arguments)
             if blocked_by is not None:
                 return self._execution_unknown(message, tool_name, blocked_by)
             self._inflight[message.id] = (exec_id, tool_name)
 
         fields = {} if lease_id is None else {"lease_id": lease_id}
-        self._audit("TOOL_CALL_ALLOWED", outcome=OUTCOME_ALLOWED, method=message.method,
+        self._audit("TARGET_CALL_ALLOWED" if target_contract else "TOOL_CALL_ALLOWED", outcome=OUTCOME_ALLOWED, method=message.method,
                     tool=tool_name, **fields)
         return None  # forward through the bridge (ID translation)
 
@@ -707,6 +764,7 @@ class RuntimeSession:
             outcome=OUTCOME_DENIED,
             tool=tool_name,
             blocked_by=blocked_by,
+            method=message.method,
             code=-32010,
             **({"approval_id": approval_id} if approval_id is not None else {}),
         )
@@ -714,7 +772,7 @@ class RuntimeSession:
 
     def _approval_flow(
         self, message: JsonRpcMessage, tool_name: str, ledger: ApprovalLedger | None,
-        *, governed: bool
+        *, governed: bool, target_contract=None, target_arguments=None
     ) -> Awaitable[None]:
         """The deferred one-shot approval (SPEC-v0.2 §5): create the binding, wait for a
         CAS decision or the watchdog, recheck the world, consume, dispatch, forward."""
@@ -725,7 +783,8 @@ class RuntimeSession:
                     message.id, JSONRPC_INTERNAL_ERROR, "no approval ledger is available"
                 ),
             )
-        return self._run_approval_flow(ledger, message, tool_name, governed=governed)
+        return self._run_approval_flow(ledger, message, tool_name, governed=governed,
+                                       target_contract=target_contract, target_arguments=target_arguments)
 
     async def _answer_locally(self, message: JsonRpcMessage, payload: Mapping[str, Any]) -> None:
         if self._send is not None:
@@ -733,9 +792,14 @@ class RuntimeSession:
 
     async def _run_approval_flow(
         self, ledger: ApprovalLedger, message: JsonRpcMessage, tool_name: str,
-        *, governed: bool
+        *, governed: bool, target_contract=None, target_arguments=None
     ) -> None:
-        arguments = self._tool_arguments(message)
+        if target_contract is not None and message.id in self._inflight:
+            await self._answer_locally(message, make_error_response(
+                message.id, JSONRPC_INVALID_PARAMS, "Duplicate in-flight request ID",
+            ))
+            return
+        arguments = target_arguments if target_contract is not None else self._tool_arguments(message)
         if arguments is None:
             await self._answer_locally(message, self._invalid_arguments(message))
             return
@@ -764,7 +828,7 @@ class RuntimeSession:
         started = time.monotonic()
         deadline = started + self._approval_timeout_ms / 1000.0
         generation = self._generation
-        l3_tool_hash = self._approval_tool_hash(tool_name)
+        l3_tool_hash = target_contract or self._approval_tool_hash(tool_name)
         path_hashes = () if local else self._lease_path_hashes(arguments)
 
         try:
@@ -826,7 +890,8 @@ class RuntimeSession:
         if (
             self._state.state is not RuntimeState.READY
             or self._generation != generation
-            or self._approval_tool_hash(tool_name) != l3_tool_hash
+            or (target_contract is None and self._approval_tool_hash(tool_name) != l3_tool_hash)
+            or (target_contract is not None and (message.id in self._inflight or not self._target_workspace_is_current()))
         ):
             ledger.decide_approval(
                 approval_id,
@@ -883,8 +948,8 @@ class RuntimeSession:
         self._inflight[message.id] = (exec_id, tool_name)
         self._audit("APPROVAL_CONSUMED", approval_id=approval_id, tool=tool_name)
         self._audit(
-            "TOOL_CALL_ALLOWED", outcome=OUTCOME_ALLOWED, method=message.method,
-            tool=tool_name, approval_id=approval_id,
+            "TARGET_CALL_ALLOWED" if target_contract else "TOOL_CALL_ALLOWED",
+            outcome=OUTCOME_ALLOWED, method=message.method, tool=tool_name, approval_id=approval_id,
         )
         if local:
             payload = self.on_client_response(message.id, self._discovery_response(message, tool_name))
@@ -992,6 +1057,8 @@ class RuntimeSession:
                     "APPROVAL_LEDGER_ERROR", outcome=OUTCOME_DENIED, exec_id=exec_id,
                     tool=tool_name, details={"cause": repr(exc)},
                 )
+        if inflight is not None and target_ledger_kind(inflight[1]) is not None:
+            return {**payload, **{key: self._target_scrub(payload[key]) for key in ("result", "error") if key in payload}}
         return self.redact_outbound(payload)
 
     def redact_outbound(self, payload: Mapping[str, Any]) -> dict[str, Any]:

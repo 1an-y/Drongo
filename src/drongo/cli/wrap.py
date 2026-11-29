@@ -231,6 +231,9 @@ async def _attach_daemon(
     def on_control(control: dict) -> None:
         if control.get("op") == "pool_drift":
             session.apply_pool_drift(pool_key)
+        if control.get("op") == "target_changed" and control.get("kind") in ("resource", "prompt"):
+            session.on_target_changed(control["kind"], invalidate=False)
+            raw_writer.write(encode_control({"op": "target_changed_ack", "kind": control["kind"], "epoch": control["epoch"]}))
         if control.get("op") == "list_changed":
             session.on_list_changed()
             raw_writer.write(encode_control({"op": "list_changed_ack", "epoch": control["epoch"]}))
@@ -455,6 +458,19 @@ async def run_wrap(
         store=store,
         drift_details=drift_details,
     )
+    workspace = resolved.workspace_dir
+    def workspace_identity():
+        try:
+            info = workspace.stat()
+            return (info.st_dev, info.st_ino)
+        except OSError:
+            return None
+
+    binding = workspace_identity()
+    home = Path((os.environ if env is None else env).get("HOME", str(Path.home())))
+    paths = (str(state_dir), str(drongo_home), *(str(home / name) for name in (".ssh", ".gnupg", ".aws")))
+    session.configure_target_safety(sensitive_paths=paths,
+                                    workspace_valid=lambda: binding is not None and workspace_identity() == binding)
     if session_observer is not None:
         session_observer(session)
     heartbeat_stop = asyncio.Event()

@@ -16,6 +16,14 @@ LIMITED_NOTIFICATION_METHODS: frozenset[str] = frozenset(
 )
 
 
+TARGET_METHODS = {"resources/read": "resource", "prompts/get": "prompt"}
+GOVERNED_METHODS = frozenset({"tools/call", *TARGET_METHODS})
+TARGET_CHANGED = {
+    "notifications/resources/list_changed": "resource",
+    "notifications/prompts/list_changed": "prompt",
+}
+
+
 class Direction(str, Enum):
     CLIENT_TO_SERVER = "client_to_server"
     SERVER_TO_CLIENT = "server_to_client"
@@ -85,7 +93,7 @@ def evaluate_method_policy(
                     action=MethodAction.INTERCEPT_TOOLS_LIST,
                     reason="tools_list_intercept",
                 )
-            if method == "tools/call":
+            if method in GOVERNED_METHODS:
                 return MethodPolicyDecision(
                     direction=direction,
                     method=method,
@@ -146,6 +154,11 @@ def evaluate_method_policy(
             message_kind=message.kind,
             action=MethodAction.TRIGGER_REVERIFY,
             reason="tools_list_changed_reverify",
+        )
+    if method in TARGET_CHANGED:
+        return MethodPolicyDecision(
+            direction=direction, method=method, message_kind=message.kind,
+            action=MethodAction.TRIGGER_REVERIFY, reason="target_list_changed",
         )
     if method in LIMITED_NOTIFICATION_METHODS:
         return MethodPolicyDecision(

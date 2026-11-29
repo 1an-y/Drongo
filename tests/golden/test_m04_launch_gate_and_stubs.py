@@ -72,7 +72,7 @@ async def test_disabled_stub_exposes_no_tools_and_never_starts_the_upstream(sand
         listed = await proxy.list_tools()
         assert listed.error is None and listed.result == {"tools": []}
         assert error_code(await proxy.call_tool("read_file")) == -32003
-        assert error_code(await proxy.request("resources/read", {"uri": "x"})) == -32008
+        assert error_code(await proxy.request("resources/read", {"uri": "x"})) == -32003
         assert proxy.state is RuntimeState.STARTING  # no FSM activity: there is nothing to verify
         assert proxy.bridge is None
 
@@ -81,8 +81,7 @@ async def test_disabled_stub_exposes_no_tools_and_never_starts_the_upstream(sand
     start = sandbox.audit_records("SESSION_START")
     assert start[0]["mode"] == "disabled_stub"
     denied = sandbox.audit_records("POLICY_DENIED")
-    assert [record["reason"] for record in denied] == ["server_not_in_effective_set"]
-    assert [record["method"] for record in sandbox.audit_records("METHOD_BLOCKED")] == ["resources/read"]
+    assert [record["reason"] for record in denied] == ["server_not_in_effective_set"] * 2
 
 
 async def test_lock_missing_stub_answers_32001_and_never_starts_the_upstream(sandbox, spawn_log) -> None:

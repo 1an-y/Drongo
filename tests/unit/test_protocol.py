@@ -108,11 +108,11 @@ def test_bidirectional_method_policy_matrix() -> None:
         ("tools/list", 3, MethodAction.INTERCEPT_TOOLS_LIST),
         ("tools/call", 4, MethodAction.INTERCEPT_TOOLS_CALL),
         ("resources/list", 5, MethodAction.DENY),
-        ("resources/read", 6, MethodAction.DENY),
+        ("resources/read", 6, MethodAction.INTERCEPT_TOOLS_CALL),
         ("resources/templates/list", 7, MethodAction.DENY),
         ("resources/subscribe", 8, MethodAction.DENY),
         ("prompts/list", 9, MethodAction.DENY),
-        ("prompts/get", 10, MethodAction.DENY),
+        ("prompts/get", 10, MethodAction.INTERCEPT_TOOLS_CALL),
         ("custom/unknown_method", 11, MethodAction.DENY),
     ]
     for method, req_id, expected_action in c2s_cases:
@@ -141,7 +141,7 @@ def test_bidirectional_method_policy_matrix() -> None:
         ("notifications/progress", MethodAction.ALLOW_NOTIFICATION_SANITIZED),
         ("notifications/message", MethodAction.ALLOW_NOTIFICATION_SANITIZED),
         ("notifications/resources/updated", MethodAction.DROP_AND_AUDIT),
-        ("notifications/prompts/list_changed", MethodAction.DROP_AND_AUDIT),
+        ("notifications/prompts/list_changed", MethodAction.TRIGGER_REVERIFY),
     ]:
         msg = parse_jsonrpc_dict({"jsonrpc": "2.0", "method": srv_notif})
         assert evaluate_method_policy(Direction.SERVER_TO_CLIENT, msg).action is expected

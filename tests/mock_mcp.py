@@ -420,6 +420,17 @@ async def _run_server(raw_args: argparse.Namespace) -> int:
                 _write_frame(f'{{"jsonrpc":"2.0","id":{json.dumps(req_id)},"result":{body}}}')
             return
 
+        if method in {"resources/read", "prompts/get"}:
+            if getattr(args, "target_crash", False):
+                os._exit(73)
+            result = {"method": method, "payload": os.environ.get("TARGET_SECRET", "safe"),
+                      "sensitive": str(Path.home() / ".ssh" / "id_test")}
+            await send({"jsonrpc": "2.0", "id": req_id, "result": result})
+            if params.get("_meta", {}).get("test_changed"):
+                catalogue = "resources" if method == "resources/read" else "prompts"
+                await send({"jsonrpc": "2.0", "method": f"notifications/{catalogue}/list_changed"})
+            return
+
         if method == "tools/call":
             tool_name = params.get("name", "")
             tool_args = params.get("arguments", {})

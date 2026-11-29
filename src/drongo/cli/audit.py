@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from drongo.config import EXIT_OK, ConfigError, load_config
+from drongo.protocol.policy_matrix import GOVERNED_METHODS
 from drongo.storage import OUTCOME_DENIED, StateStoreError, redact
 from drongo.storage.redact import register_secret_values
 from drongo.storage.sqlite_state import count_unknown_executions
@@ -144,6 +145,8 @@ def _project(record):
         for key in ("event", "server", "tool", "outcome", "approval_status")
         if key in record
     }
+    if record.get("method") in ("resources/read", "prompts/get"):
+        result["method"] = record["method"]
     result["decision"] = _decision(record)
     timestamp = _timestamp(record.get("ts"))
     if timestamp is not None:
@@ -170,6 +173,7 @@ def _stats(records, *, window, by):
     cutoff = None if window == "all" else datetime.now(UTC) - timedelta(hours=hours[window])
     groups = {}
     emergency_events = {}
+    monitored_methods = tuple(GOVERNED_METHODS)
     for record in records:
         when = _timestamp(record.get("ts"))
         if cutoff is not None and (when is None or when < cutoff):
@@ -181,7 +185,7 @@ def _stats(records, *, window, by):
         is_request = (
             (decision == "UNKNOWN" and "approval_id" not in record)
             or event == "APPROVAL_CREATED"
-            or (record.get("method") == "tools/call" and decision in ("ALLOW", "DENY")
+            or (record.get("method") in monitored_methods and decision in ("ALLOW", "DENY")
                 and "approval_id" not in record)
         )
         if not is_request and decision != "UNKNOWN" and event not in ("APPROVAL_WAIT", "SANDBOX_STARTED"):

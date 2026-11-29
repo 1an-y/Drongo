@@ -224,6 +224,17 @@ class SyncUsageError(StateStoreError):
     """A store method was called with an argument combination it cannot serve."""
 
 
+_TARGET_SUFFIX_GLOB = "[0-9a-f]" * 64
+_TARGET_GLOBS = tuple(f"{kind}:{_TARGET_SUFFIX_GLOB}" for kind in ("resource", "prompt"))
+
+
+def target_ledger_kind(name: str) -> str | None:
+    kind, sep, digest = name.partition(":")
+    if sep and kind in {"resource", "prompt"} and len(digest) == 64 and not set(digest) - set("0123456789abcdef"):
+        return kind
+    return None
+
+
 def _pid_alive(pid: int) -> bool:
     """True when a process with `pid` exists.
 
@@ -579,6 +590,8 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
                         "SELECT server_name FROM sessions WHERE session_id = ?", (session_id,),
                     ).fetchone()[0]
                     self._invalidate_server_leases(conn, server_name)
+                if cursor.rowcount and transition.to_state == CLOSED_STATE:
+                    self._mark_targets_unknown(conn, session_id)
         if cursor.rowcount == 0:
             raise KeyError(f"Unknown or already closed session id '{session_id}'.")
 
@@ -839,6 +852,40 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
             "DELETE FROM lease_candidates WHERE approval_id IN "
             "(SELECT approval_id FROM approvals WHERE server_name = ?)", (server_name,),
         )
+
+    def invalidate_target_leases(self, server_name: str, kind: str) -> None:
+        prefix = f"{kind}:{_TARGET_SUFFIX_GLOB}"
+        with self._translated(), self._immediate() as conn:
+            now = _utc_now()
+            conn.execute(
+                "UPDATE approval_leases SET revoked_at = ? WHERE server_name = ? "
+                "AND tool_name GLOB ? AND revoked_at IS NULL", (now, server_name, prefix),
+            )
+            conn.execute(
+                "UPDATE approvals SET status = 'CANCELLED', decided_at = ?, decided_by = 'runtime', "
+                "decision_reason = 'target_list_changed' WHERE server_name = ? AND tool_name GLOB ? "
+                "AND status IN ('PENDING', 'APPROVED')", (now, server_name, prefix),
+            )
+
+    def mark_session_targets_unknown(self, session_id: str) -> None:
+        with self._translated(), self._immediate() as conn:
+            self._mark_targets_unknown(conn, session_id)
+
+    @staticmethod
+    def _mark_targets_unknown(conn: sqlite3.Connection, session_id: str) -> list[str]:
+        rows = conn.execute(
+            "UPDATE tool_executions SET state = 'UNKNOWN', error_code = -32010 "
+            "WHERE session_id = ? AND state = 'DISPATCHED' AND "
+            "(tool_name GLOB ? OR tool_name GLOB ?) "
+            "RETURNING exec_id, server_name, tool_name", (session_id, *_TARGET_GLOBS),
+        ).fetchall()
+        now = _utc_now()
+        for _, server, target in rows:
+            conn.execute(
+                "UPDATE approval_leases SET revoked_at = ? WHERE server_name = ? "
+                "AND tool_name = ? AND revoked_at IS NULL", (now, server, target),
+            )
+        return [execution for execution, _, _ in rows]
 
     def find_lease(
         self, *, session_id: str, server_name: str, tool_name: str, l3_tool_hash: str,
@@ -1196,6 +1243,12 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
                         "WHERE session_id = ? AND closed_at IS NULL",
                         (moment, moment, session_id),
                     )
+                for (session_id,) in conn.execute(
+                    "SELECT DISTINCT e.session_id FROM tool_executions e JOIN sessions s USING (session_id) "
+                    "WHERE e.state = 'DISPATCHED' AND s.closed_at IS NOT NULL AND "
+                    "(e.tool_name GLOB ? OR e.tool_name GLOB ?)", _TARGET_GLOBS,
+                ).fetchall():
+                    swept.extend(self._mark_targets_unknown(conn, session_id))
                 candidates = conn.execute(
                     "SELECT e.exec_id FROM tool_executions e JOIN sessions s USING (session_id) "
                     "WHERE e.state = 'DISPATCHED' AND s.closed_at IS NOT NULL"

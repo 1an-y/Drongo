@@ -49,13 +49,20 @@ def target_operands(method: str, server: str, params: object) -> tuple[str, dict
         host = normalize_host(ipv6 or raw_host)
         if host is None or (ipv6 is not None and ":" not in host) or (port is not None and not 1 <= int(port) <= 65535):
             return None
-        rendered = (f"[{host}]" if ipv6 else host) + (f":{port}" if port else "")
+        default_port = {"https": 443, "http": 80}.get(scheme)
+        rendered = f"[{host}]" if ipv6 else host
+        if port is not None and int(port) != default_port:
+            rendered += f":{int(port)}"
     if scheme in {"http", "https"} and not host:
         return None
-    if scheme == "file" and (host or not path.startswith("/")):
-        return None
-    if path.startswith("/") and lexical_path(path, "/") is None:
-        return None
+    if scheme == "file":
+        if host or suffix or not path.startswith("/"):
+            return None
+        parts = lexical_path(path, "/")
+        if parts is None:
+            return None
+        path = "/" + "/".join(parts)
+        authority = ""
     if ".." in path.split("/"):
         return None
     target = scheme + ":" + ("//" + rendered if authority is not None else "") + path + (suffix or "")
