@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.3.0]
+
+- **M39.** Added Linux bubblewrap resource limits, per-instance cgroup task budgets, workspace tightening and fail-closed readiness checks. Existing L1 hashes carry forward when limits are absent.
+- **M40.** Added global and per-server structured and bounded-regex output masking for governed replies, audit and SSE replay. Credential masking remains mandatory.
+- **M41.** Verified native quota, panic and manual `UNKNOWN` recovery together. Existing v1.2.0 locks, SQLite v3 history, timed leases and replay cursors carry forward.
+
 ## [1.2.0]
 
 - **M36.** Added pure lexical resource and prompt policy rules with monotonic workspace overlays and default-deny evaluation.
@@ -68,6 +74,7 @@
 - Client import with secret references and redacted integrity and sync plans. `sync` defaults to all enabled clients and reports launch fields it clears during explicit adoption.
 - Apache-2.0 packaging, Linux and macOS CI on Python 3.12 and 3.13, isolated wheel smoke tests, and Trusted Publishing workflows for TestPyPI and PyPI.
 
+[1.3.0]: https://github.com/1an-y/Drongo/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/1an-y/Drongo/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/1an-y/Drongo/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/1an-y/Drongo/compare/v0.6.0...v1.0.0

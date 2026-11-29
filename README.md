@@ -10,14 +10,15 @@
 
 Drongo is a declarative Model Context Protocol (MCP) control plane and runtime security gateway. Define your upstream servers once, sync their proxy entries across supported clients, and enforce the same tool policy when each client calls them. Drongo 1.0 freezes the configuration, lockfile, state ledger, CLI and protocol contracts for the 1.x series. Existing v0.5.0 and v0.6.0 configurations and locks carry forward without a mandatory relock. See the [1.0 contract](docs/SPEC-v1.0.0.md).
 
-| Capability | Drongo 1.2 support |
+| Capability | Drongo 1.3 support |
 | --- | --- |
 | Upstreams | Local stdio, remote Streamable HTTP and legacy SSE |
 | Integrity | RFC 8785 launch and tool hashes, declared supply-chain guarantees, remote TLS evidence, protocol and capability validation |
 | Governance | Default-deny tool, resource and prompt policies, lexical parameter assertions, workspace restrictions, approval leases, durable execution history and the `UNKNOWN` recovery gate |
 | Daemon and discovery | Same-user Unix sockets, authenticated loopback HTTP, four pool isolation modes and policy-filtered progressive tool discovery |
 | Remote authentication and recovery | OAuth PKCE loopback and manual login, single-flight refresh, upstream SSE resume and bounded downstream replay persisted in SQLite |
-| Process confinement | Opt-in Linux bubblewrap and macOS Seatbelt for local stdio, with fail-closed startup and `drongo doctor` diagnostics |
+| Process confinement | Opt-in Linux bubblewrap and macOS Seatbelt for local stdio, with fail-closed startup and `drongo doctor` diagnostics. Linux supports optional per-instance task limits and per-process rlimits |
+| Output redaction | Mandatory credential masking with optional global and per-server structured field and bounded regex rules for responses, audit and SSE replay |
 | Operations | Filtered audit history, decision and latency statistics, and persistent emergency freeze with lease revocation and managed process reclamation |
 | Client adapters | Codex, Claude Code, VS Code, OpenCode, Antigravity, ZCode, Qoder and Hermes, with ownership checks and journaled rollback. Pi remains disabled pending a verified extension schema |
 | Runtime support | Python 3.12 or later. The release matrix covers Linux and macOS on Python 3.12 and 3.13 |
@@ -270,9 +271,18 @@ drongo doctor
 - **Verify.** The integrity engine records launch configuration, reports the level of execution provenance it can establish, and fingerprints the complete tool and capability snapshots.
 - **Protect.** Each downstream session has its own policy, approvals, and execution ledger. The proxy checks protocol methods in both directions, validates tools before making them available, and applies default-deny policy to calls. Upstream drift can block the session.
 
+### Linux resource limits and custom redaction
+
+Set `sandbox.resources` on an enabled local stdio sandbox. `max_pids` limits tasks per instance through a delegated cgroup v2 pids controller. Start Drongo in the delegated unit's `drongo-control` subgroup. `max_memory_mb`, `max_cpu_seconds`, `max_file_size_mb`, and `max_open_files` apply kernel rlimits. Run `drongo doctor` to check host capability before authorizing and locking a changed launch policy. Workspace overlays can tighten limits on workspace-bound instances. Linux quota settings require Linux bubblewrap. Existing configurations without quotas keep their launch hashes.
+
+Add structured field masks and bounded regex patterns under global `redaction.rules` or `servers.<name>.redaction.rules`. Configured masks run after mandatory credential redaction. Drongo applies them before delivering governed replies and writing diagnostic audit fields or SSE events. Stored SSE events are filtered again when replayed. See the [v1.3.0 specification](docs/SPEC-v1.3.0.md) for accepted patterns, configuration and compatibility details.
+
 ### Explicit Non-Guarantees
 
 Emergency termination owns daemon-managed process trees and connections. An already running standalone process or remote service can continue an operation after the local transport closes. Operator reconciliation remains necessary for an UNKNOWN outcome. The process confinement limits below also apply to panic.
+
+- Linux rlimits bound a process or file as documented. They provide no aggregate memory, CPU or disk allocation guarantee. `max_pids` bounds simultaneous tasks in the delegated instance, including threads. A requested quota requires the corresponding host capability.
+- Redaction covers known credentials and configured fields or text patterns. Data split across values or encoded in an unknown form may escape those matches. Existing audit and ledger files follow their established retention policy.
 
 - `path_under` is a lexical check with no filesystem I/O. Symlinks, hard links, mounts and upstream path resolution can change the actual target. Runtime confinement depends on the enabled OS sandbox, filesystem permissions and the resources explicitly granted to the process.
 - On macOS, the Seatbelt supervisor reclaims the upstream process group. Descendants that deliberately create a new group or call `setsid` can escape group cleanup. A `SIGKILL` between the creation of the temporary `.sb` file and supervisor startup can leave the `0600` profile behind. It contains policy rules and no secret values.

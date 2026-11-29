@@ -60,7 +60,19 @@ jobs:
       - name: Run the full suite with short Unix socket paths
         run: |
           test_tmp="$(mktemp -d /tmp/drongo-ci.XXXXXX)"
-          uv run --locked pytest -v --basetemp "$test_tmp"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+            if ! systemctl --user show-environment >/dev/null 2>&1; then
+              sudo systemctl start "user@$(id -u).service"
+            fi
+            systemd-run --user --wait --pipe --collect --quiet --working-directory="$PWD" \
+              --property=Delegate=pids --property=DelegateSubgroup=drongo-control \
+              --setenv="UV_PYTHON=$UV_PYTHON" --setenv=DRONGO_CI_REQUIRE_SANDBOX=1 \
+              --setenv=DRONGO_TEST_DELEGATION=1 \
+              "$(command -v uv)" run --locked pytest -v --basetemp "$test_tmp"
+          else
+            uv run --locked pytest -v --basetemp "$test_tmp"
+          fi
       - name: Report macOS sandbox startup crashes
         if: failure() && runner.os == 'macOS'
         run: |

@@ -1,0 +1,25 @@
+schema_version: '0.1'
+defaults:
+  profile: default
+  on_unknown_tool: deny
+  on_drift: block
+  on_list_changed: reverify
+  probe_timeout_ms: 5000
+  audit_log: ${DRONGO_STATE_DIR}/audit.jsonl
+servers:
+  mock:
+    command: ${HOME}/python
+    args: ['${HOME}/mock_mcp.py']
+    integrity:
+      guarantee: dev_unpinned
+profiles:
+  default:
+    servers: [mock]
+    allow: []
+    deny: []
+    require_approval: [mock.read_file]
+resource_rules:
+  - {name: v12_resource, server: mock, target: 'docs://host.test/summary', decision: ALLOW}
+prompt_rules:
+  - {name: v12_prompt, server: mock, target: summary, decision: ALLOW}
+clients: {}
