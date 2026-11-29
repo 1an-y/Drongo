@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Static architectural boundary and security invariant checker for Drongo.
 
-Enforces the 10-module layout, strict unidirectional dependency DAG,
+Enforces the module layout, strict unidirectional dependency DAG,
 stdlib/third-party dependency constraints, pure-function policy rules,
 ban on preexec_fn, and AuditSink/StateStore separation.
 """
@@ -24,6 +24,7 @@ EXPECTED_MODULES: frozenset[str] = frozenset(
         "runtime",
         "transport",
         "process",
+        "sandbox",
         "sync",
         "storage",
     }
@@ -33,7 +34,8 @@ ALLOWED_INTERNAL_DEPS: dict[str, frozenset[str]] = {
     "protocol": frozenset(),
     "storage": frozenset(),
     "policy": frozenset(),
-    "process": frozenset(),
+    "process": frozenset({"config", "sandbox"}),
+    "sandbox": frozenset({"config"}),
     "transport": frozenset({"protocol"}),
     "config": frozenset({"policy", "storage"}),
     "integrity": frozenset({"config", "policy", "protocol", "storage"}),
@@ -59,6 +61,7 @@ ALLOWED_THIRD_PARTY_BY_MODULE: dict[str, frozenset[str]] = {
     "storage": frozenset(),
     "policy": frozenset(),
     "process": frozenset(),
+    "sandbox": frozenset(),
     "transport": frozenset({"httpx"}),
     "runtime": frozenset(),
     "cli": frozenset(),
@@ -102,9 +105,9 @@ FORBIDDEN_POLICY_STDLIB_MODULES: frozenset[str] = frozenset(
 FORBIDDEN_POLICY_CALLS: frozenset[str] = frozenset({"open", "eval", "exec", "__import__"})
 
 TRANSITIVE_FORBIDDEN: dict[str, frozenset[str]] = {
-    "policy": frozenset({"storage", "runtime", "transport", "process"}),
-    "runtime": frozenset({"transport", "cli", "sync"}),
-    "sync": frozenset({"runtime", "transport", "process"}),
+    "policy": frozenset({"storage", "runtime", "transport", "process", "sandbox"}),
+    "runtime": frozenset({"transport", "cli", "sync", "sandbox"}),
+    "sync": frozenset({"runtime", "transport", "process", "sandbox"}),
     "protocol": EXPECTED_MODULES - {"protocol"},
     "storage": EXPECTED_MODULES - {"storage"},
 }

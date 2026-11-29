@@ -6,7 +6,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from drongo.config.errors import ConfigError
 from drongo.config.paths import expand_placeholders
 from drongo.policy import EffectivePolicy, ProfilePolicy
 from drongo.policy.parameters import ParamRule
@@ -73,11 +72,6 @@ class ServerConfig:
     @property
     def is_remote(self) -> bool:
         return self.transport in REMOTE_TRANSPORTS
-
-    def require_unsandboxed_launch(self) -> None:
-        """Block existing launch paths until they can enforce the sandbox contract."""
-        if self.sandbox is not None and self.sandbox.enabled:
-            raise ConfigError(f"Server '{self.name}' requires an OS sandbox; no backend is available.")
 
     def expand_command(self, context: Mapping[str, str]) -> str:
         return expand_placeholders(

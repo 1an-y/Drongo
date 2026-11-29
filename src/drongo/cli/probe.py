@@ -29,7 +29,7 @@ from drongo.integrity import IntegrityError, collect_all_tools
 from drongo.process import (
     ProcessTimeoutError,
     run_with_watchdog,
-    spawn_stdio_process,
+    spawn_server_stdio,
 )
 from drongo.protocol import (
     SUPPORTED_PROTOCOL_VERSIONS,
@@ -382,26 +382,14 @@ async def _probe_stdio_server(
     cwd: Path | None = None,
     timeout_ms: int,
 ) -> ProbeResult:
-    server.require_unsandboxed_launch()
-    context = build_placeholder_context(cwd=cwd, env=env)
-    command = server.expand_command(context)
-    args = server.expand_args(context)
     # Secrets resolve lazily, right before this server is launched (missing -> Exit Code 3).
     secrets = resolve_server_secrets(server, env=env)
 
     try:
-        managed = await spawn_stdio_process(
-            command,
-            args,
-            env_allowlist=server.env_allowlist,
-            env=server.expand_env(context),
-            secrets=secrets,
-            host_env=env,
-            cwd=cwd,
-        )
+        managed = await spawn_server_stdio(server, secrets=secrets, host_env=env, cwd=cwd)
     except OSError as exc:
         raise ProbeFailureError(
-            f"cannot start upstream command '{command}' for server '{server.name}': {exc}"
+            f"cannot start upstream command '{server.command}' for server '{server.name}': {exc}"
         ) from exc
 
     stderr_task: asyncio.Task[None] | None = None

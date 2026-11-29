@@ -41,7 +41,7 @@ from drongo.integrity import (
     sha256_file,
 )
 from drongo.integrity.errors import LocalExecError
-from drongo.process import build_clean_env
+from drongo.process import build_server_env
 
 HEURISTIC_WARNING_BANNER = (
     "Heuristic Warning (heuristic only: may be a false positive or a false negative; "
@@ -98,11 +98,7 @@ def compute_server_status(
     else:
         expanded_command = server.expand_command(context)
         # Mirror the PATH the scrubbed child will actually use (absent PATH -> os.defpath).
-        clean_env = build_clean_env(
-            env_allowlist=server.env_allowlist,
-            env=server.expand_env(context),
-            host_env=env,
-        )
+        clean_env = build_server_env(server, context, host_env=env)
         search_path = clean_env["PATH"] if "PATH" in clean_env else os.defpath
 
         try:

@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping, Sequence
 
+from drongo.config import ConfigError, ServerConfig
+
 
 def build_clean_env(
     *,
@@ -33,4 +35,45 @@ def build_clean_env(
         for key, value in secrets.items():
             cleaned[key] = value
 
+    return cleaned
+
+
+def build_server_env(
+    server: ServerConfig,
+    context: Mapping[str, str],
+    *,
+    host_env: Mapping[str, str] | None,
+    secrets: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    overrides = server.expand_env(context)
+    if server.sandbox is None or not server.sandbox.enabled:
+        return build_clean_env(
+            env_allowlist=server.env_allowlist,
+            env=overrides,
+            secrets=secrets,
+            host_env=host_env,
+        )
+
+    if secrets and {"PATH", "HOME", "TMPDIR"} & secrets.keys():
+        raise ConfigError(
+            "Sandbox PATH, HOME and TMPDIR cannot be targets of secret references."
+        )
+    cleaned = {"PATH": os.defpath, "HOME": "/tmp", "TMPDIR": "/tmp"}
+    cleaned.update(
+        build_clean_env(
+            env_allowlist=server.sandbox.env_passthrough,
+            env=overrides,
+            secrets=secrets,
+            host_env=host_env,
+        )
+    )
+    # The wrapper itself is dynamically linked and starts outside the sandbox.
+    if any(
+        key.startswith("LD_")
+        or key in {"GLIBC_TUNABLES", "GCONV_PATH", "LOCPATH", "NLSPATH"}
+        for key in cleaned
+    ):
+        raise ConfigError(
+            "Sandbox environment cannot include host loader or locale overrides."
+        )
     return cleaned

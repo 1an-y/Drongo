@@ -30,7 +30,6 @@ from drongo.config import (
     DrongoConfig,
     ResolvedEffectiveConfig,
     ServerConfig,
-    build_placeholder_context,
     load_config,
     lookup_local_exec_pin,
     resolve_effective_policy,
@@ -47,7 +46,7 @@ from drongo.integrity import (
     host_platform_key,
     load_lock_if_present,
 )
-from drongo.process import spawn_stdio_process
+from drongo.process import spawn_server_stdio
 from drongo.runtime import (
     LaunchMode,
     RuntimeSession,
@@ -286,17 +285,8 @@ async def _run_live(
         upstream_writer = remote.frame_writer
         reclaim_upstream = remote.aclose
     else:
-        context = build_placeholder_context(cwd=cwd, env=env)
         try:
-            managed = await spawn_stdio_process(
-                server.expand_command(context),
-                server.expand_args(context),
-                env_allowlist=server.env_allowlist,
-                env=server.expand_env(context),
-                secrets=secrets,
-                host_env=env,
-                cwd=cwd,
-            )
+            managed = await spawn_server_stdio(server, secrets=secrets, host_env=env, cwd=cwd)
         except OSError as exc:
             raise ConfigError(
                 f"Cannot start upstream command '{server.command}' for server '{server.name}': {exc}"
@@ -465,7 +455,6 @@ async def run_wrap(
         client_writer = StdioFrameWriter(raw_writer)
     try:
         if requires_upstream(mode):
-            config.servers[server_name].require_unsandboxed_launch()
             daemon_endpoints: tuple | None = None
             if daemon_mode != "standalone":
                 daemon_endpoints = await _attach_daemon(

@@ -45,7 +45,6 @@ from drongo.config import (
     DaemonConfig,
     DrongoConfig,
     ServerConfig,
-    build_placeholder_context,
     load_config,
 )
 from drongo.integrity import (
@@ -55,7 +54,7 @@ from drongo.integrity import (
     host_platform_key,
     load_lock_if_present,
 )
-from drongo.process import spawn_stdio_process
+from drongo.process import spawn_server_stdio
 from drongo.protocol import (
     MAX_FRAME_BYTES,
     DrongoErrorCode,
@@ -597,7 +596,6 @@ class DaemonServer:
         name = control.get("server")
         try:
             server = self.config.servers[name]
-            server.require_unsandboxed_launch()
             launch_hash = compute_l1_launch_hash(server)
             if control.get("l1_launch_hash") != launch_hash:
                 raise ConfigError(
@@ -699,16 +697,7 @@ class DaemonServer:
                 raise
             return upstream, upstream.aclose
 
-        context = build_placeholder_context(cwd=cwd, env=self.env)
-        managed = await spawn_stdio_process(
-            server.expand_command(context),
-            server.expand_args(context),
-            env_allowlist=server.env_allowlist,
-            env=server.expand_env(context),
-            secrets=values,
-            host_env=self.env,
-            cwd=cwd,
-        )
+        managed = await spawn_server_stdio(server, secrets=values, host_env=self.env, cwd=cwd)
 
         async def consume_stderr() -> None:
             while await managed.stderr.read(65536):

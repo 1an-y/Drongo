@@ -10,7 +10,9 @@ from collections.abc import Awaitable, Mapping, Sequence
 from pathlib import Path
 from typing import TypeVar
 
-from drongo.process.env import build_clean_env
+from drongo.config import ServerConfig, build_placeholder_context, resolve_drongo_home
+from drongo.process.env import build_clean_env, build_server_env
+from drongo.sandbox import compile_bwrap, probe_bwrap
 
 T = TypeVar("T")
 
@@ -123,16 +125,50 @@ async def spawn_stdio_process(
         secrets=secrets,
         host_env=host_env,
     )
+    return await _spawn((command, *args), clean_env, cwd, stream_limit)
+
+
+async def spawn_server_stdio(
+    server: ServerConfig,
+    *,
+    host_env: Mapping[str, str] | None,
+    cwd: Path | None,
+    secrets: Mapping[str, str],
+) -> ManagedProcess:
+    """Apply the server's stdio launch contract before creating a subprocess."""
+    context = build_placeholder_context(cwd=cwd, env=host_env)
+    command, args = server.expand_command(context), server.expand_args(context)
+    launch_env = build_server_env(server, context, host_env=host_env, secrets=secrets)
+    policy = server.sandbox
+    if policy is None or not policy.enabled:
+        return await _spawn((command, *args), launch_env, cwd, SUBPROCESS_STREAM_LIMIT)
+
+    backend = await probe_bwrap(policy.network)
+    with compile_bwrap(
+        backend, policy, command, args, context=context, launch_env=launch_env,
+        drongo_home=resolve_drongo_home(host_env),
+        workspace_bound=server.isolation not in {"per-profile", "shared"},
+    ) as (argv, descriptors):
+        return await _spawn(argv, launch_env, cwd, SUBPROCESS_STREAM_LIMIT, descriptors)
+
+
+async def _spawn(
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    cwd: str | Path | None,
+    stream_limit: int,
+    pass_fds: tuple[int, ...] = (),
+) -> ManagedProcess:
     proc = await asyncio.create_subprocess_exec(
-        command,
-        *args,
+        *argv,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env=clean_env,
+        env=env,
         cwd=str(cwd) if cwd is not None else None,
         start_new_session=True,
         limit=stream_limit,
+        pass_fds=pass_fds,
     )
     try:
         pgid = os.getpgid(proc.pid)
