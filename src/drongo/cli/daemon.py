@@ -767,7 +767,17 @@ class DaemonServer:
                 raise
             return upstream, upstream.aclose
 
+        started = asyncio.get_running_loop().time()
         managed = await spawn_server_stdio(server, secrets=values, host_env=self.env, cwd=cwd)
+        if self._audit is not None and server.sandbox is not None and server.sandbox.enabled:
+            try:
+                self._audit.record(
+                    "SANDBOX_STARTED", server=server.name,
+                    duration_ms=(asyncio.get_running_loop().time() - started) * 1000,
+                )
+            except BaseException:
+                await managed.terminate_process_group()
+                raise
 
         async def consume_stderr() -> None:
             while await managed.stderr.read(65536):

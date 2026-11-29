@@ -248,6 +248,7 @@ async def _run_live(
     env: Mapping[str, str] | None,
     cwd: Path | None,
     session: RuntimeSession,
+    audit: AuditSink,
     client_reader: StdioFrameReader,
     client_writer: StdioFrameWriter,
     bridge_observer: Callable[[StdioProtocolBridge], None] | None = None,
@@ -289,12 +290,22 @@ async def _run_live(
         upstream_writer = remote.frame_writer
         reclaim_upstream = remote.aclose
     else:
+        started = asyncio.get_running_loop().time()
         try:
             managed = await spawn_server_stdio(server, secrets=secrets, host_env=env, cwd=cwd)
         except OSError as exc:
             raise ConfigError(
                 f"Cannot start upstream command '{server.command}' for server '{server.name}': {exc}"
             ) from exc
+        if server.sandbox is not None and server.sandbox.enabled:
+            try:
+                audit.record(
+                    "SANDBOX_STARTED", server=server.name,
+                    duration_ms=(asyncio.get_running_loop().time() - started) * 1000,
+                )
+            except BaseException:
+                await managed.terminate_process_group()
+                raise
         upstream_reader = StdioFrameReader(managed.stdout)
         upstream_writer = StdioFrameWriter(managed.stdin)
         reclaim_upstream = managed.terminate_process_group
@@ -483,6 +494,7 @@ async def run_wrap(
                 env=env,
                 cwd=cwd,
                 session=session,
+                audit=audit,
                 client_reader=client_reader,
                 client_writer=client_writer,
                 bridge_observer=bridge_observer,

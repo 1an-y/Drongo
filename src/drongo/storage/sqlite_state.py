@@ -1154,3 +1154,20 @@ class SQLiteWALStateStore(StateStore, ApprovalLedger):
                     (*TERMINAL_EXECUTION_STATES, cutoff),
                 )
         return swept
+
+
+def count_unknown_executions(state_dir: Path) -> int:
+    """Read the current count without sweeping, creating or migrating the ledger."""
+    path = state_dir / STATE_DB_FILENAME
+    if not path.exists():
+        return 0
+    try:
+        conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)
+        try:
+            return conn.execute(
+                "SELECT count(*) FROM tool_executions WHERE state = 'UNKNOWN'"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        raise StateStoreError("Cannot read UNKNOWN executions from the state database.") from None

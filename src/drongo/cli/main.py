@@ -17,7 +17,7 @@ from drongo.cli.approve_cmd import (
     run_approve_revoke,
     run_approve_watch,
 )
-from drongo.cli.audit import run_audit
+from drongo.cli.audit import run_audit, run_report
 from drongo.cli.auth import run_auth
 from drongo.cli.daemon import (
     run_daemon_reload,
@@ -239,6 +239,19 @@ def build_parser() -> argparse.ArgumentParser:
         dest="denied_only",
         help="Show only denied or blocked events.",
     )
+
+    audit_sub = audit_parser.add_subparsers(dest="audit_command")
+    audit_tail = audit_sub.add_parser("tail", help="Show recent matching audit events.")
+    audit_tail.add_argument("--n", type=int, default=20)
+    audit_tail.add_argument("--server")
+    audit_tail.add_argument("--tool")
+    audit_tail.add_argument("--decision", choices=("ALLOW", "DENY", "REQUIRE_APPROVAL", "UNKNOWN"))
+    audit_tail.add_argument("--code", type=int)
+    audit_tail.add_argument("--json", action="store_true", dest="as_json")
+    audit_stats = audit_sub.add_parser("stats", help="Aggregate audited requests and timings.")
+    audit_stats.add_argument("--window", choices=("1h", "24h", "7d", "all"), default="24h")
+    audit_stats.add_argument("--by", choices=("server", "tool"), default="server")
+    audit_stats.add_argument("--json", action="store_true", dest="as_json")
 
     approve_parser = subparsers.add_parser(
         "approve",
@@ -612,6 +625,8 @@ def run_cli(
             )
 
         if args.command == "audit":
+            if args.audit_command:
+                return run_report(args, drongo_home=drongo_home, state_dir=state_dir, env=env, cwd=cwd)
             return run_audit(
                 drongo_home=drongo_home,
                 env=env,

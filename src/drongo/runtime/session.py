@@ -532,6 +532,9 @@ class RuntimeSession:
             if decision.action is DecisionAction.REQUIRE_APPROVAL:
                 ledger = self._store if isinstance(self._store, ApprovalLedger) else None
                 return self._approval_flow(message, tool_name, ledger, governed=governed)
+            self._audit(
+                "TOOL_CALL_ALLOWED", outcome=OUTCOME_ALLOWED, method=message.method, tool=tool_name
+            )
             return self.redact_outbound(self._discovery_response(message, tool_name))
 
         # Policy first: a hidden tool is indistinguishable from a non-existent one.
@@ -675,7 +678,8 @@ class RuntimeSession:
         return tuple(hashes)
 
     def _execution_unknown(
-        self, message: JsonRpcMessage, tool_name: str, blocked_by: str
+        self, message: JsonRpcMessage, tool_name: str, blocked_by: str,
+        *, approval_id: str | None = None
     ) -> dict[str, Any]:
         """-32010: an identical earlier call has an unresolved outcome (SPEC-v0.2 §6.4)."""
         self._audit(
@@ -683,6 +687,8 @@ class RuntimeSession:
             outcome=OUTCOME_DENIED,
             tool=tool_name,
             blocked_by=blocked_by,
+            code=-32010,
+            **({"approval_id": approval_id} if approval_id is not None else {}),
         )
         return execution_unknown_error(message.id, exec_id=blocked_by)
 
@@ -725,7 +731,7 @@ class RuntimeSession:
         blockers = ledger.unknown_blockers(self.server_name, tool_name, args_jcs_sha256)
         if blockers:
             await self._answer_locally(
-                message, execution_unknown_error(message.id, exec_id=blockers[0]["exec_id"])
+                message, self._execution_unknown(message, tool_name, blockers[0]["exec_id"])
             )
             return
 
@@ -735,7 +741,8 @@ class RuntimeSession:
         expires_at = _iso_moment(
             datetime.now(UTC) + timedelta(milliseconds=self._approval_timeout_ms)
         )
-        deadline = time.monotonic() + self._approval_timeout_ms / 1000.0
+        started = time.monotonic()
+        deadline = started + self._approval_timeout_ms / 1000.0
         generation = self._generation
         l3_tool_hash = self._approval_tool_hash(tool_name)
         path_hashes = () if local else self._lease_path_hashes(arguments)
@@ -766,6 +773,8 @@ class RuntimeSession:
         while True:
             record = ledger.get_approval(approval_id)
             status = record["status"] if record is not None else "PENDING"
+            if status in {"APPROVED", "DENIED", "EXPIRED", "CANCELLED"}:
+                self._audit_approval_wait(tool_name, status, started)
             if status == "APPROVED":
                 break
             if status in {"DENIED", "EXPIRED", "CANCELLED"}:
@@ -780,6 +789,7 @@ class RuntimeSession:
                     decided_by="watchdog",
                     decision_reason="watchdog_timeout",
                 ):
+                    self._audit_approval_wait(tool_name, "EXPIRED", started)
                     await self._refuse(
                         ledger, message, tool_name, approval_id, exec_id,
                         {"status": "EXPIRED", "decision_reason": "watchdog_timeout"},
@@ -838,14 +848,15 @@ class RuntimeSession:
                 ledger, exec_id, tool_name, approval_id, "unknown_gate", error_code=-32010
             )
             await self._answer_locally(
-                message, execution_unknown_error(message.id, exec_id=blocked_by)
+                message, self._execution_unknown(message, tool_name, blocked_by, approval_id=approval_id)
             )
             return
 
         self._inflight[message.id] = (exec_id, tool_name)
         self._audit("APPROVAL_CONSUMED", approval_id=approval_id, tool=tool_name)
         self._audit(
-            "TOOL_CALL_ALLOWED", outcome=OUTCOME_ALLOWED, method=message.method, tool=tool_name
+            "TOOL_CALL_ALLOWED", outcome=OUTCOME_ALLOWED, method=message.method,
+            tool=tool_name, approval_id=approval_id,
         )
         if local:
             payload = self.on_client_response(message.id, self._discovery_response(message, tool_name))
@@ -860,6 +871,13 @@ class RuntimeSession:
             )
             return
         await self._forward_client(message)
+
+    def _audit_approval_wait(self, tool_name: str, status: str, started: float) -> None:
+        fields = {"code": -32006} if status in {"EXPIRED", "DENIED"} else {}
+        self._audit(
+            "APPROVAL_WAIT", tool=tool_name, approval_status=status,
+            duration_ms=(time.monotonic() - started) * 1000, **fields,
+        )
 
     async def _refuse(
         self,

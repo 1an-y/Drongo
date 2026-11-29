@@ -135,3 +135,7 @@ OAuth 网络调用由 `transport/` 执行，CLI 组装配置和存储回调。`s
 ## v1.0.0
 
 现行边界为 11 个模块。沙箱经 `process/` 接入，远程 MCP 和 OAuth 的 HTTP 客户端经 `transport/` 接入。下游守护进程使用标准库，状态由 `storage/` 持久化。稳定公开入口见 [v1.0.0 规格](SPEC-v1.0.0.md)。
+
+## v1.1.0 审计查询与紧急冻结
+
+CLI 读取 JSONL 审计流并将 UNKNOWN 数从 SQLite 单独读取。daemon 的本地 UDS 承载控制请求，SQLite 保存全局冻结状态。派发和租约签发检查冻结状态，进程回收沿用现有池与沙箱机制。见 [ADR-015](adr/ADR-015-audit-cli-and-emergency-freeze.md)。
