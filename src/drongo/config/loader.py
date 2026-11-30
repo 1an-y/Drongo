@@ -43,7 +43,7 @@ from drongo.config.redaction import RedactionRule, compile_mask_pattern
 from drongo.policy import validate_pattern
 from drongo.policy.parameters import ParamRule, normalize_host
 from drongo.policy.targets import TargetRule
-from drongo.policy.presets import expand_presets
+from drongo.policy.presets import expand_presets, preset_recommendations
 from drongo.policy.seccomp import SeccompPolicy
 from drongo.policy.network import EgressAllowlist
 
@@ -1088,10 +1088,31 @@ def load_config(
     env: Mapping[str, str] | None = None,
 ) -> DrongoConfig:
     """Strictly parse and validate drongo.yaml without eagerly resolving secret values."""
+    return _parse_config(_expand_config(_load_yaml_mapping(config_path)), cwd=cwd, env=env)
+
+
+def _expand_config(raw: dict[str, Any]) -> dict[str, Any]:
     try:
-        root = expand_presets(_load_yaml_mapping(config_path))
+        return expand_presets(raw)
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
+
+
+def load_config_preview(
+    config_path: Path,
+    *,
+    cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    recommendations: bool = False,
+) -> dict[str, Any]:
+    """Return a validated user-scope document or its separate preset recommendations."""
+    raw = _load_yaml_mapping(config_path)
+    expanded = _expand_config(raw)
+    _parse_config(expanded, cwd=cwd, env=env)
+    return preset_recommendations(raw) if recommendations else expanded
+
+
+def _parse_config(root: dict[str, Any], *, cwd: Path | None, env: Mapping[str, str] | None) -> DrongoConfig:
     allowed_top = frozenset(
         {"schema_version", "defaults", "servers", "profiles", "clients", "daemon", "resource_rules", "prompt_rules", "redaction"}
     )

@@ -112,13 +112,14 @@ async def test_gt99_v06_upgrade_preserves_launch_evidence_credentials_and_ledger
 
 
 @pytest.mark.parametrize(("group", "commands"), [
-    ((), "init import plan trust lock doctor verify tokens policy wrap daemon audit approve sync state auth freeze panic unfreeze"),
+    ((), "init config import plan trust lock doctor verify tokens policy wrap daemon audit approve sync state auth freeze panic unfreeze"),
     (("trust",), "workspace server"),
     (("daemon",), "start stop status reload"),
     (("approve",), "list allow leases revoke deny watch"),
     (("state",), "list resolve"),
     (("auth",), "login status logout"),
     (("policy",), "test"),
+    (("config",), "expand"),
 ])
 def test_gt100_public_command_tree(sandbox, group, commands):
     result = sandbox.run_process(*group, "--help")

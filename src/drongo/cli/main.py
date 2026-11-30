@@ -50,6 +50,7 @@ from drongo.config import (
     resolve_drongo_state_dir,
     trust_workspace,
 )
+from drongo.config.preview import render_config_preview
 from drongo.integrity import IntegrityError
 from drongo.process import ProcessTimeoutError
 from drongo.storage import StateStoreError, scrub_text
@@ -77,6 +78,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Overwrite an existing drongo.yaml.",
     )
+
+    config_parser = subparsers.add_parser("config", help="Preview the user configuration.")
+    config_sub = config_parser.add_subparsers(dest="config_command", required=True)
+    expand = config_sub.add_parser("expand", help="Preview validated preset expansion as YAML.")
+    expand.add_argument("--dry-run", action="store_true", help="Print only, the default behavior.")
+    expand.add_argument("--recommendations", action="store_true", help="Show inactive review examples instead of effective configuration.")
 
     import_parser = subparsers.add_parser(
         "import",
@@ -468,6 +475,11 @@ def run_cli(
     try:
         if args.command == "policy":
             return run_policy_test(args, drongo_home=drongo_home, state_dir=state_dir, env=env, cwd=cwd)
+
+        if args.command == "config":
+            print(render_config_preview(drongo_home=drongo_home, cwd=cwd, env=env,
+                                        recommendations=args.recommendations), end="")
+            return EXIT_OK
 
         if args.command == "init":
             config_path = init_config(drongo_home, force=bool(args.force))
