@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -57,6 +58,14 @@ from drongo.process import ProcessTimeoutError
 _PER_SERVER_FAILURE_ORDER: tuple[int, ...] = (EXIT_DRIFT, EXIT_PROBE_TIMEOUT, EXIT_CONFIG_ERROR)
 
 
+@contextmanager
+def _lock_operation(operation: str) -> Iterator[None]:
+    try:
+        yield
+    except OSError as exc:
+        raise ConfigError(f"drongo lock: cannot {operation}: {exc}") from exc
+
+
 def _print_locked_server(
     status: ServerStatus,
     entry: LockEntry,
@@ -100,7 +109,9 @@ def run_lock(
     trust_new: bool,
 ) -> int:
     """Probe each target server and atomically rewrite drongo.lock."""
-    config = load_config(drongo_home / "drongo.yaml", cwd=cwd, env=env)
+    config_path = drongo_home / "drongo.yaml"
+    with _lock_operation(f"load configuration '{config_path}'"):
+        config = load_config(config_path, cwd=cwd, env=env)
     if server_name is not None and server_name not in config.servers:
         raise ConfigError(
             f"Unknown server '{server_name}'; defined servers: {sorted(config.servers)}."
@@ -109,20 +120,24 @@ def run_lock(
         (server_name,) if server_name is not None else tuple(sorted(config.servers))
     )
     lock_path = drongo_home / LOCK_FILENAME
-    existing = load_lock_if_present(lock_path)
+    with _lock_operation(f"read existing lock '{lock_path}'"):
+        existing = load_lock_if_present(lock_path)
     locked_servers = dict(existing.servers) if existing is not None else {}
-    statuses = [compute_server_status(config.servers[name], env=env, cwd=cwd) for name in target_names]
+    with _lock_operation("inspect server launch configuration"):
+        statuses = [compute_server_status(config.servers[name], env=env, cwd=cwd) for name in target_names]
 
     # Trust gate for every target before a single upstream process is started (Exit 6).
     for status in statuses:
         locked_entry = locked_servers.get(status.server.name)
+        with _lock_operation(f"read trust record for server '{status.server.name}'"):
+            trusted_hash = lookup_trusted_server_hash(state_dir, status.server.name)
         authorize_probe(
             status.server,
             current_l1_launch_hash=status.l1_launch_hash,
             locked_l1_launch_hash=(
                 locked_entry.l1_launch_hash if locked_entry is not None else None
             ),
-            trusted_l1_launch_hash=lookup_trusted_server_hash(state_dir, status.server.name),
+            trusted_l1_launch_hash=trusted_hash,
             trust_new=trust_new,
         )
 
@@ -145,7 +160,8 @@ def run_lock(
             local_status = None
             digest_check = None
         else:
-            local_status = evaluate_local_exec(status, lookup_local_exec_pin(state_dir, name))
+            with _lock_operation(f"read local-exec pin for server '{name}'"):
+                local_status = evaluate_local_exec(status, lookup_local_exec_pin(state_dir, name))
             digest_check = check_host_binary_digest(
                 status.l2,
                 host_platform=host_platform,
@@ -181,6 +197,8 @@ def run_lock(
         except (IntegrityError, ConfigError, ProbeFailureError, ProcessTimeoutError) as exc:
             failures.append((name, exc))
             continue
+        except OSError as exc:
+            raise ConfigError(f"drongo lock: cannot probe server '{name}': {exc}") from exc
 
         # The upstream-declared serverInfo from the probe becomes remote channel
         # evidence in the L2 record (SPEC-v0.3 §8); stdio probes report None.
@@ -221,16 +239,18 @@ def run_lock(
         )
 
     if locked_now:
-        write_lock(lock_path, LockFile(servers=locked_servers))
+        with _lock_operation(f"write lock '{lock_path}'"):
+            write_lock(lock_path, LockFile(servers=locked_servers))
         print(f"Wrote {lock_path} ({len(locked_servers)} server(s) locked)")
     for name, local in to_pin:
-        pin_local_exec(
-            state_dir,
-            name,
-            command=local.command,
-            realpath=local.realpath,
-            sha256=local.sha256,
-        )
+        with _lock_operation(f"record local-exec pin for server '{name}'"):
+            pin_local_exec(
+                state_dir,
+                name,
+                command=local.command,
+                realpath=local.realpath,
+                sha256=local.sha256,
+            )
     still_unpinned = [name for name in unpinned if name not in dict(to_pin)]
     if still_unpinned:
         print(

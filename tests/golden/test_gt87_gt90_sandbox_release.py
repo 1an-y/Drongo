@@ -12,6 +12,7 @@ from collections import Counter
 from contextlib import AsyncExitStack, closing
 from pathlib import Path
 
+import pytest
 import yaml
 from conftest import MOCK_MCP, error_code, lock_for_wrap, wait_until, wrapped
 from daemon_gt_helpers import running_daemon
@@ -132,8 +133,9 @@ async def test_gt88_concurrent_workspace_pools_have_independent_filesystem_views
         assert [path.read_text() for path in workspace.glob("result-*")] == [workspace.name] * 3
 
 
+@pytest.mark.parametrize("enabled", [False, True], ids=["sandbox-off", "sandbox-on"])
 async def test_gt89_lexical_policy_allows_alias_but_sandbox_blocks_target(
-    sandbox, sandbox_backend, monkeypatch,
+    sandbox, sandbox_backend, monkeypatch, enabled,
 ):
     workspace = sandbox.root / "workspace"
     workspace.mkdir()
@@ -144,28 +146,27 @@ async def test_gt89_lexical_policy_allows_alias_but_sandbox_blocks_target(
     (workspace / "alias").symlink_to(outside)
     (workspace / "inside").write_text("inside")
     monkeypatch.chdir(workspace)
-    for enabled in (False, True):
-        config = configure_filesystem(sandbox, enabled=enabled)
+    config = configure_filesystem(sandbox, enabled=enabled)
+    if enabled:
+        config["servers"]["mock"]["sandbox"]["deny_paths"] = [str(outside.resolve())]
+    config["profiles"]["default"]["param_rules"] = [{
+        "name": "workspace_paths", "tool": "mock.access_file", "argument": "path",
+        "operator": "path_under", "value": "${WORKSPACE}", "on_failure": "deny",
+    }]
+    sandbox.config_path.write_text(json.dumps(config))
+    await lock_for_wrap(sandbox)
+    async with wrapped(sandbox, daemon_mode="standalone", cwd=workspace) as client:
+        assert await client.reach_ready() == ["access_file"]
+        assert error_code(await client.call_tool("access_file", {"path": "../common/outside"})) == -32003
+        assert (await client.call_tool("access_file", {"path": "inside"})).result["value"] == "inside"
+        result = await client.call_tool("access_file", {"path": "alias"})
+        assert result.error is None
         if enabled:
-            config["servers"]["mock"]["sandbox"]["deny_paths"] = [str(outside.resolve())]
-        config["profiles"]["default"]["param_rules"] = [{
-            "name": "workspace_paths", "tool": "mock.access_file", "argument": "path",
-            "operator": "path_under", "value": "${WORKSPACE}", "on_failure": "deny",
-        }]
-        sandbox.config_path.write_text(json.dumps(config))
-        await lock_for_wrap(sandbox)
-        async with wrapped(sandbox, daemon_mode="standalone", cwd=workspace) as client:
-            assert await client.reach_ready() == ["access_file"]
-            assert error_code(await client.call_tool("access_file", {"path": "../common/outside"})) == -32003
-            assert (await client.call_tool("access_file", {"path": "inside"})).result["value"] == "inside"
-            result = await client.call_tool("access_file", {"path": "alias"})
-            assert result.error is None
-            if enabled:
-                assert result.result["errno"] in {errno.EACCES, errno.ENOENT, errno.EPERM}
-                write = await client.call_tool("access_file", {"path": "alias", "write": "unexpected"})
-                assert write.result["errno"] in {errno.EACCES, errno.ENOENT, errno.EPERM, errno.EROFS}
-            else:
-                assert result.result["value"] == "synthetic outside content"
+            assert result.result["errno"] in {errno.EACCES, errno.ENOENT, errno.EPERM}
+            write = await client.call_tool("access_file", {"path": "alias", "write": "unexpected"})
+            assert write.result["errno"] in {errno.EACCES, errno.ENOENT, errno.EPERM, errno.EROFS}
+        else:
+            assert result.result["value"] == "synthetic outside content"
     assert outside.read_text() == "synthetic outside content"
 
 

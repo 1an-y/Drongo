@@ -27,6 +27,7 @@ from drongo.sandbox import EgressGateway, PROXY_URL, prepare_sandbox, receive_li
 
 SUBPROCESS_STREAM_LIMIT = 16 * 1024 * 1024 + 1024
 DEFAULT_TERM_GRACE_SECONDS = 1.0
+_GROUP_EXIT_GRACE_SECONDS = 0.5
 
 
 class ProcessTimeoutError(TimeoutError):
@@ -51,11 +52,27 @@ def _is_process_group_alive(pgid: int) -> bool:
         return True
 
 
-def _signal_process_group(pgid: int, sig: signal.Signals) -> None:
+async def _wait_for_group_exit(pgid: int, timeout_s: float) -> bool:
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while _is_process_group_alive(pgid):
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(0.01)
+    return True
+
+
+async def _signal_process_group(pgid: int, sig: signal.Signals) -> None:
     try:
         os.killpg(pgid, sig)
     except ProcessLookupError:
         pass
+    except PermissionError as exc:
+        # Darwin can return EPERM while an exiting group has no signalable
+        # members. Only ESRCH from the group probe confirms it has gone.
+        if not await _wait_for_group_exit(pgid, _GROUP_EXIT_GRACE_SECONDS):
+            raise PermissionError(
+                exc.errno, f"cannot send {sig.name} to upstream process group {pgid}: {exc.strerror}"
+            ) from exc
 
 
 class ManagedProcess:
@@ -106,17 +123,17 @@ class ManagedProcess:
 
     async def _terminate(self, grace_period_s: float) -> int | None:
         """Two-stage reclamation of the upstream's process group."""
+        if self.pgid <= 1 or self.pgid == os.getpgrp():
+            raise ValueError(f"Unsafe process group for upstream termination: {self.pgid}")
         if self._gateway is not None:
             await self._gateway.close()
         if self._owner_fd is not None:
             # The Seatbelt owner has a separate group and reaps the sandbox wrapper.
             self._close_owner_pipe()
-        elif self.proc.returncode is None or _is_process_group_alive(self.pgid):
-            _signal_process_group(self.pgid, signal.SIGTERM)
-            deadline = time.monotonic() + max(0.0, grace_period_s)
-            while _is_process_group_alive(self.pgid) and time.monotonic() < deadline:
-                await asyncio.sleep(0.02)
-            _signal_process_group(self.pgid, signal.SIGKILL)
+        elif _is_process_group_alive(self.pgid):
+            await _signal_process_group(self.pgid, signal.SIGTERM)
+            if not await _wait_for_group_exit(self.pgid, grace_period_s):
+                await _signal_process_group(self.pgid, signal.SIGKILL)
         if self._cgroup is not None:
             self._cgroup.kill()
 
@@ -125,9 +142,7 @@ class ManagedProcess:
         while self.proc.returncode is None:
             await asyncio.sleep(0.01)
         self.proc._transport.close()
-        kill_deadline = time.monotonic() + 0.5
-        while _is_process_group_alive(self.pgid) and time.monotonic() < kill_deadline:
-            await asyncio.sleep(0.01)
+        await _wait_for_group_exit(self.pgid, _GROUP_EXIT_GRACE_SECONDS)
         if self._cgroup is not None:
             await self._cgroup.close()
         return self.proc.returncode
