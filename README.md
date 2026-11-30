@@ -40,6 +40,20 @@ Set `sandbox.seccomp.profile` to `default` or `strict` on a Linux bubblewrap ser
 
 Set `egress_allowlist` on remote servers or on the `sandbox` of an outbound Linux service. List exact domains, wildcard subdomains or CIDRs. The Linux sandbox uses an isolated TCP CONNECT gateway. Software inside the sandbox needs CONNECT proxy support. The [v1.4.0 specification](docs/SPEC-v1.4.0.md) describes rule combinations, workspace overrides and compatibility with existing locks.
 
+### Preview built-in service presets
+
+Add `preset: context7@v1` to an existing server entry to opt in. Keep its command, integrity declaration, credential references, and reviewed sandbox settings. Other built-in selectors are `deepwiki@v1`, `huggingface@v1`, and `zai-mcp-server@v1`. Presets contribute exact tool rules to profiles that list the server. Explicit profile lists take precedence.
+
+```sh
+drongo config expand --dry-run
+```
+
+```sh
+drongo config expand --recommendations
+```
+
+The expanded YAML is a masked preview. Recommendations show separate Linux sandbox, Seccomp, quota and egress examples for review. Opting into a preset enables sandboxing and disables networking by default for stdio unless the server defines its own sandbox settings. Keep explicit launch settings on an existing deployment and check `drongo verify --offline` before applying changes. See the [preset contract](docs/SPEC-PRESETS.md) for the tool lists, workspace precedence, and relocking rules.
+
 ## Quick start
 
 Install the console command with [uv](https://docs.astral.sh/uv/).

@@ -235,3 +235,9 @@ GT-91–GT-98 的输入、行为及里程碑归属见 [v0.6.0 增量规格 §5](
 | GT-122 | 独立验收域名和 CIDR。覆盖无效规则、工作区收紧、DNS 答案约束、远程 TLS/SPKI 与重定向，以及真实网络命名空间的 CONNECT 转发和脱敏拒绝审计。 |
 | GT-123 | 真实 Linux `bwrap` 中共同验证 cgroup、rlimit、Seccomp、出口名单、追加脱敏和离线仿真。 |
 | GT-124 | v1.3.0 原始锁离线通过，SQLite v3 的审批、租约、完成及 UNKNOWN 调用和 SSE 回放游标保留。 |
+
+## 内置服务安全画像验收
+
+- `test_policy_presets.py` 验证四项画像的确定性、覆盖顺序、隔离作用域和非法版本拒绝。
+- `test_presets.py` 验证默认路径断言、工作区单调收紧、L1 稳定与漂移、展开后非法配置退出 `3`。
+- `test_preset_cli.py` 验证 YAML 预览只读与脱敏、审阅建议不生效、离线裁决和现有 `doctor`、`verify`、信任及运行时漂移门禁。
