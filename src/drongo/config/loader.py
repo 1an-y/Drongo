@@ -43,6 +43,7 @@ from drongo.config.redaction import RedactionRule, compile_mask_pattern
 from drongo.policy import validate_pattern
 from drongo.policy.parameters import ParamRule, normalize_host
 from drongo.policy.targets import TargetRule
+from drongo.policy.presets import expand_presets
 from drongo.policy.seccomp import SeccompPolicy
 from drongo.policy.network import EgressAllowlist
 
@@ -1087,7 +1088,10 @@ def load_config(
     env: Mapping[str, str] | None = None,
 ) -> DrongoConfig:
     """Strictly parse and validate drongo.yaml without eagerly resolving secret values."""
-    root = _load_yaml_mapping(config_path)
+    try:
+        root = expand_presets(_load_yaml_mapping(config_path))
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from None
     allowed_top = frozenset(
         {"schema_version", "defaults", "servers", "profiles", "clients", "daemon", "resource_rules", "prompt_rules", "redaction"}
     )
